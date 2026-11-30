@@ -26,7 +26,7 @@ TOOL = {
                                 "type": "object",
                                 "properties": {
                                     "id": {"type": "integer"},
-                                    "text": {"type": "string", "description": "Corrected subtitle text for this phrase: fix mis-heard words and product names, remove fillers. Keep the same meaning; do not add words that were not spoken."},
+                                    "text": {"type": "string", "description": "Corrected subtitle text for this phrase: fix mis-heard words and product names, remove fillers. Keep the same meaning; do not add words that were not spoken. Separate subtitle lines with ' | ' as instructed."},
                                 },
                                 "required": ["id", "text"],
                             },
@@ -56,14 +56,19 @@ Rules:
 - Give each clip a different selling angle; avoid reusing the same phrases across clips where possible.
 - Respect the duration target using the given timestamps (sum of phrase durations).
 - Never invent claims, prices or promotions that were not spoken. Subtitle text corrects spelling only.
+- Subtitle line breaks: inside each phrase's text, put ' | ' between on-screen subtitle lines. Break at natural
+  Thai phrase / breath boundaries, aiming for the requested syllables per line (shorter or longer is fine when the
+  meaning needs it). Never split a word, a name, or a number from its unit (990 บาท); keep ending particles
+  (ครับ ค่ะ นะ เลย ...) with the words before them; prefer starting a line with connectors (และ แต่ ที่ เพราะ ถ้า).
 - Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists."""
 
 
-def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print):
+def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syllables=6):
     lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
     user = (
         f"Product context from the seller (may be empty): {context or '-'}\n\n"
-        f"Make {n_clips} clips, each {min_s}-{max_s} seconds long.\n\n"
+        f"Make {n_clips} clips, each {min_s}-{max_s} seconds long.\n"
+        f"Subtitle lines: about {syllables} Thai syllables each.\n\n"
         f"Transcript phrases:\n{lines}"
     )
     log(f"ส่งบทพูด {len(phrases)} ท่อนให้ Claude เลือกไฮไลท์…")
@@ -78,7 +83,7 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print):
             pid = ph.get("id")
             if pid in by_id and pid not in seen:
                 seen.add(pid)
-                kept.append({"id": pid, "text": (ph.get("text") or by_id[pid]["text"]).strip()})
+                kept.append({"id": pid, "text": _fix_breaks((ph.get("text") or by_id[pid]["text"]).strip(), syllables)})
         if kept:
             c["phrases"] = kept
             c["duration"] = round(sum(by_id[p["id"]]["e"] - by_id[p["id"]]["s"] for p in kept), 1)
@@ -134,3 +139,15 @@ def _ask(client, model, user, log):
     if data is None:
         raise RuntimeError("Claude ไม่ได้ส่งรายการคลิปกลับมา ลองกดวิเคราะห์อีกครั้ง")
     return data
+
+
+def _fix_breaks(text, syllables):
+    """Make sure every phrase has line breaks: keep Claude's, split any line that is far too long, or add them."""
+    from render import _syllables, _words, smart_split
+
+    parts = [p.strip() for p in text.split("|") if p.strip()] if "|" in text else smart_split(text, syllables)
+    out = []
+    for p in parts:
+        n = sum(w["syl"] for w in _words(p))
+        out += smart_split(p, syllables) if n > syllables * 2 else [p]
+    return " | ".join(out)

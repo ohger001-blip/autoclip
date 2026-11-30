@@ -46,6 +46,7 @@ DEFAULTS = {
     # Self-update source (GitHub "owner/repo"). Private repo: put GITHUB_TOKEN=... in .env
     "update_repo": "ohger001-blip/autoclip",
     "update_branch": "main",
+    "auto_update": True,
     # Filler words removed even if Claude kept them
     "fillers": ["เอ่อ", "อ่า", "อืม", "อึม", "เอิ่ม", "อ้า", "เออ"],
 }

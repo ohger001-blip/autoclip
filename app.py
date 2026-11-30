@@ -154,8 +154,24 @@ def _apply_table(state, table):
     return clips
 
 
+def resplit(state, table, syl):
+    """Re-break every subtitle row automatically (overwrites manual '|' edits)."""
+    if not state or table is None:
+        raise gr.Error("กดวิเคราะห์ก่อน")
+    from render import smart_split
+
+    df = table.copy()
+    n = 0
+    for row, (ci, kind, pi) in enumerate(state["rows"]):
+        if kind == "sub" and row < len(df):
+            df.iat[row, 3] = " | ".join(smart_split(str(df.iat[row, 3] or ""), int(syl)))
+            n += 1
+    gr.Info(f"แบ่งวรรคใหม่ {n} แถว (ประมาณ {int(syl)} พยางค์ต่อบรรทัด)")
+    return df
+
+
 # ---------------------------------------------------------------- step 1
-def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
+def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()):
     logs = []
 
     def log(msg):
@@ -190,7 +206,8 @@ def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
         log("2/2 ให้ Claude เลือกท่อนไฮไลท์…")
         progress(0.88, desc="Claude กำลังอ่านบทและเลือกท่อนไฮไลท์ (ประมาณ 30–90 วินาที)")
         yield out()
-        sel = select_clips(phrases, int(n_clips), int(min_s), int(max_s), context, CFG["claude_model"], log)
+        sel = select_clips(phrases, int(n_clips), int(min_s), int(max_s), context, CFG["claude_model"], log,
+                           syllables=int(syl))
         if not sel["clips"]:
             log("Claude ไม่ได้เลือกคลิปใดเลย ลองปรับความยาวหรือจำนวนคลิป")
             yield out()
@@ -455,6 +472,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
             with gr.Row():
                 upd_check = gr.Button("เช็กอัปเดต", size="sm")
                 upd_go = gr.Button("อัปเดตเลย", variant="primary", size="sm", visible=False)
+            auto_upd = gr.Checkbox(value=CFG.get("auto_update", True),
+                                   label="อัปเดตอัตโนมัติทุกครั้งที่เปิดโปรแกรม")
 
     with gr.Tabs() as tabs:
         # ---------------- ① analyze
@@ -481,7 +500,13 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     gr.Markdown("แถวที่กำลังพูดจะไฮไลท์สีส้ม · คลิกช่อง **เวลา** ครั้งเดียวเพื่อกระโดดไปท่อนนั้น")
                 with gr.Column(scale=3):
                     gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · ดับเบิลคลิกช่อง "
-                                "**เวลา** เพื่อขยับจุดตัดเข้า–ออก (เช่น `1:45.0–1:49.5`) · ห้ามเพิ่ม/ลบแถว")
+                                "**เวลา** เพื่อขยับจุดตัดเข้า–ออก (เช่น `1:45.0–1:49.5`) · ห้ามเพิ่ม/ลบแถว\n\n"
+                                "**แบ่งวรรคซับ:** เครื่องหมาย `|` คือจุดขึ้นบรรทัดใหม่บนจอ ย้าย เพิ่ม หรือลบ `|` "
+                                "ได้เองตามจังหวะพูด เช่น `ปวดหลังบ่อย | ทรงตัวไม่ดี`")
+                    with gr.Row(equal_height=True):
+                        syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, scale=3,
+                                        label="พยางค์ต่อบรรทัด (ประมาณ — ใช้ตอนแบ่งวรรคอัตโนมัติ)")
+                        resplit_btn = gr.Button("แบ่งวรรคใหม่ทั้งหมด", scale=1)
                     table = gr.Dataframe(headers=HEADERS, datatype=["str", "str", "str", "str"], interactive=True,
                                          wrap=True, static_columns=[0, 1], elem_id="sub-table",
                                          column_widths=["18%", "14%", "14%", "54%"], show_label=False,
@@ -514,10 +539,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                         keyword_fx = gr.Dropdown(list(KW_LABELS), value=_label(KW_LABELS, CFG["keyword_fx"]),
                                                  label="ไฮไลท์คีย์เวิร์ด")
                         active_word = gr.Checkbox(value=CFG["active_word"], label="ไฮไลท์คำที่กำลังพูด (ทีละคำ)")
-                    with gr.Row():
-                        syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, label="พยางค์ต่อบรรทัด")
-                        pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
-                                        label="ตำแหน่ง (% จากล่าง: 5 ล่าง · 50 กลาง · 90 บน)")
+                    pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
+                                    label="ตำแหน่ง (% จากล่าง: 5 ล่าง · 50 กลาง · 90 บน)")
 
                    with gr.Tab("ป้ายฮุก"):
                     hook_enabled = gr.Checkbox(value=CFG["hook_enabled"], label="แสดงป้ายฮุก")
@@ -592,6 +615,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     notes = gr.Markdown()
 
     upd_check.click(check_update, None, [upd_msg, upd_go])
+    auto_upd.input(lambda v: save_settings({"auto_update": bool(v)}), auto_upd, None)
     upd_go.click(do_update, None, [upd_msg, upd_go]).success(None, None, None, js=RELOAD_JS)
     demo.load(auto_check, None, [upd_msg, upd_go, upd_box])
 
@@ -611,7 +635,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     style_inputs = [controls[k] for k in STYLE_KEYS]
     pv_inputs = [state, video, table, *style_inputs]
     pv = dict(fn=preview, inputs=pv_inputs, outputs=preview_vid, show_progress="hidden")
-    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state, tabs, src_video],
+    resplit_btn.click(resplit, [state, table, syl], table).then(**pv)
+    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], [logbox, table, state, tabs, src_video],
                       show_progress_on=logbox).then(**pv)
     template.input(apply_template, template, style_inputs).then(**pv)
     for k, c in zip(STYLE_KEYS, style_inputs):
@@ -630,4 +655,6 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
 if __name__ == "__main__":
     restarted = updater.consume_restart_flag()
+    if CFG.get("auto_update", True) and not restarted:
+        updater.auto_update(CFG)  # installs a newer version and relaunches (via run.bat) if there is one
     demo.queue().launch(inbrowser=not restarted, server_port=7860, css=CSS, head=SYNC_JS, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])

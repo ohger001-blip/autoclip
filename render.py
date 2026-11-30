@@ -1,5 +1,6 @@
 """Turn one selected clip into a finished 9:16 MP4: cuts, zoom, subtitles, SFX, music, loudness."""
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -96,26 +97,100 @@ def _syllables(word):
     return max(1, len([s for s in syllable_tokenize(word, engine="dict") if s.strip()]))
 
 
-def _chunks(text, max_syl):
-    """Split subtitle text into lines of at most `max_syl` Thai syllables, breaking at word boundaries."""
-    tokens = word_tokenize(text, engine="newmm", keep_whitespace=True)
-    out, cur, n = [], "", 0
-    for tok in tokens:
+# Thai line-breaking hints
+_NO_LINE_START = {"ครับ", "ค่ะ", "คะ", "นะ", "นะคะ", "นะครับ", "จ้า", "จ้ะ", "น่ะ", "เลย", "ว่า", "มาก", "กัน",
+                  "ไป", "มา", "ได้", "แล้ว", "อยู่", "ไหม", "มั้ย", "หรอ", "เนอะ", "สุด", "จริง", "ขึ้น", "ลง", "ออก"}
+_UNITS = {"บาท", "%", "เปอร์เซ็นต์", "ชิ้น", "วัน", "เดือน", "ปี", "นาที", "วินาที", "ชั่วโมง", "ครั้ง", "คน", "ตัว",
+          "อัน", "ขวด", "กล่อง", "ซอง", "แพ็ค", "ml", "มล.", "กรัม", "กก.", "กิโล", "ลิตร", "เซน", "นิ้ว", "เท่า"}
+_GOOD_LINE_START = {"และ", "แต่", "หรือ", "ที่", "ซึ่ง", "เพราะ", "ถ้า", "ก็", "จะ", "ด้วย", "เพื่อ", "โดย", "ทำให้", "แล้วก็",
+                    "ส่วน", "สำหรับ", "ตอนนี้", "วันนี้", "แถม", "พอ", "เวลา", "ถึง", "จน", "อย่าง", "ใคร", "ใช้"}
+
+
+_NO_LINE_END = {"ของ", "ที่", "และ", "กับ", "ใน", "จาก", "ให้", "จะ", "แต่", "หรือ", "ซึ่ง", "เพื่อ", "โดย", "การ",
+                "ความ", "ด้วย", "แค่", "ราคา", "ได้", "เป็น", "คือ", "มี"}
+
+
+def _words(text):
+    """Merge newmm tokens into words with syllable counts and a flag for a space before them."""
+    words, space = [], False
+    for tok in word_tokenize(text, engine="newmm", keep_whitespace=True):
         if tok.isspace():
-            cur += " " if cur else ""
+            space = True
             continue
-        if re.fullmatch(r"[ๆฯ.,!?…)\]\"']+", tok):  # never start a line with ๆ or punctuation
-            cur = cur.rstrip() + tok
+        if words and re.fullmatch(r"[ๆฯ.,!?…)\]\"']+", tok):
+            words[-1]["t"] += tok
             continue
-        k = _syllables(tok)
-        if cur.strip() and n + k > max_syl:
-            out.append(cur.strip())
-            cur, n = "", 0
-        cur += tok
-        n += k
-    if cur.strip():
-        out.append(cur.strip())
+        words.append({"t": tok, "syl": _syllables(tok), "space": space})
+        space = False
+    return words
+
+
+def smart_split(text, target):
+    """Split a sentence into subtitle lines of about `target` syllables at natural Thai boundaries.
+
+    Dynamic programming over break positions: a line costs its squared distance from the target, and a break
+    is cheaper at a space or before a conjunction, and expensive before an ending particle or between a
+    number and its unit.
+    """
+    words = _words(text.replace("|", " "))
+    n = len(words)
+    if n == 0:
+        return []
+    target = max(1, int(target))
+
+    def brk(i):  # cost of starting a new line at word i (i > 0)
+        w, prev = words[i]["t"], words[i - 1]["t"]
+        c = 0.0
+        if words[i]["space"]:
+            c -= 3
+        if w in _GOOD_LINE_START:
+            c -= 2
+        if w in _NO_LINE_START or w.startswith("ๆ"):
+            c += 6
+        if prev in _NO_LINE_END:
+            c += 5
+        if w in _UNITS and re.search(r"\d", prev):
+            c += 25
+        if re.fullmatch(r"[\d,\.]+", w) and prev in {"ราคา", "แค่", "เพียง", "ลด", "เหลือ"}:
+            c += 4
+        return c
+
+    def line(a, b):  # words[a:b] as one line
+        syl = sum(w["syl"] for w in words[a:b])
+        c = (syl - target) ** 2 / target
+        if syl > target * 1.6:
+            c += 30
+        if b - a == 1 and syl <= 1 and n > 1:
+            c += 4
+        return c
+
+    best = [0.0] + [math.inf] * n
+    back = [0] * (n + 1)
+    for b in range(1, n + 1):
+        for a in range(max(0, b - 40), b):
+            if best[a] == math.inf:
+                continue
+            c = best[a] + line(a, b) + (brk(a) if a > 0 else 0)
+            if c < best[b]:
+                best[b], back[b] = c, a
+    cuts, b = [], n
+    while b > 0:
+        cuts.append((back[b], b))
+        b = back[b]
+    out = []
+    for a, b in reversed(cuts):
+        txt = ""
+        for k, w in enumerate(words[a:b]):
+            txt += (" " if w["space"] and k else "") + w["t"]
+        out.append(txt)
     return out
+
+
+def _chunks(text, max_syl):
+    """Subtitle lines for one phrase. '|' in the text marks manual line breaks; otherwise split automatically."""
+    if "|" in text:
+        return [p.strip() for p in text.split("|") if p.strip()]
+    return smart_split(text, max_syl)
 
 
 ANIMATIONS = ["none", "pop", "bounce", "slide", "fade", "zoom", "type"]

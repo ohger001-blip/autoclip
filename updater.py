@@ -180,3 +180,27 @@ def consume_restart_flag():
         os.remove(path)
         return True
     return False
+
+
+def auto_update(cfg):
+    """Called at startup: if a newer version exists, install it and exit with RESTART_CODE so run.bat relaunches.
+    Any failure just prints a note and lets the current version start."""
+    try:
+        has, loc, rem, _ = check(cfg)
+    except Exception as e:
+        print(f"[AutoClip] เช็กอัปเดตไม่ได้ ({str(e)[:120]}) — เปิดเวอร์ชันเดิม")
+        return
+    if not has:
+        return
+    print(f"[AutoClip] พบเวอร์ชันใหม่ v{rem} (ตอนนี้ v{loc}) — กำลังอัปเดตอัตโนมัติ…")
+    try:
+        apply(cfg, lambda m: print("[AutoClip] " + m))
+    except Exception as e:
+        print(f"[AutoClip] อัปเดตไม่สำเร็จ: {str(e)[:300]} — เปิดเวอร์ชันเดิม")
+        return
+    if _vt(local_version()) < _vt(rem):
+        print("[AutoClip] ไฟล์เวอร์ชันใหม่ไม่ครบ — เปิดเวอร์ชันเดิม")
+        return
+    print("[AutoClip] อัปเดตเสร็จ กำลังเปิดโปรแกรมใหม่…")
+    sys.stdout.flush()
+    os._exit(RESTART_CODE)
