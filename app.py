@@ -118,8 +118,8 @@ def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
     def log(msg):
         logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
-    def out(table=None, state=None):
-        return "\n".join(logs), (table if table is not None else gr.update()), state
+    def out(table=None, state=None, tab=None):
+        return "\n".join(logs), (table if table is not None else gr.update()), state, (tab or gr.update())
 
     src = _path(video)
     if not src:
@@ -160,8 +160,8 @@ def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
         data, rows = _table(sel, by_id)
         state = {"src": src, "out_dir": out_dir, "phrases": phrases, "sel": sel, "rows": rows}
         progress(1.0, desc="เสร็จ")
-        log("เสร็จ → ตรวจ/แก้ซับในตาราง ปรับสไตล์ซับ แล้วกด '2. เรนเดอร์'")
-        yield out(data, state)
+        log("เสร็จ → ไปแท็บ ② ตรวจ/แก้ซับ แล้ว ③ ปรับสไตล์ และ ④ เรนเดอร์")
+        yield out(data, state, gr.Tabs(selected="edit"))
     except Exception as e:
         log(f"ผิดพลาด: {e}")
         log(traceback.format_exc()[-1500:])
@@ -321,72 +321,95 @@ async () => {
 
 
 # ---------------------------------------------------------------- UI
+CSS = """
+#pv-col { position: sticky; top: 8px; align-self: flex-start; }
+#pv-col video { max-height: 78vh; }
+.compact .form { gap: 6px; }
+"""
+
 with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as demo:
     state = gr.State(None)
-    gr.Markdown(f"## AutoClip — ตัดคลิปรีวิวสินค้าเป็นคลิปสั้นอัตโนมัติ  ·  v{updater.local_version()}")
-    with gr.Accordion("อัปเดตโปรแกรม", open=False) as upd_box:
-        upd_msg = gr.Markdown("")
-        with gr.Row():
-            upd_check = gr.Button("เช็กอัปเดต", size="sm")
-            upd_go = gr.Button("อัปเดตเลย", variant="primary", size="sm", visible=False)
-    with gr.Row():
-        with gr.Column(scale=1):
-            gr.Markdown("### 1. วิเคราะห์")
-            video = gr.File(label="ไฟล์รีวิว (mp4/mov)", file_types=["video"])
-            context = gr.Textbox(label="ข้อมูลสินค้า (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)",
-                                 placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee", lines=2)
-            n_clips = gr.Slider(1, 8, value=4, step=1, label="จำนวนคลิป")
+    with gr.Row(equal_height=True):
+        gr.Markdown(f"## AutoClip · v{updater.local_version()}")
+        with gr.Accordion("อัปเดตโปรแกรม", open=False) as upd_box:
+            upd_msg = gr.Markdown("")
             with gr.Row():
-                min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
-                max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
-            analyze_btn = gr.Button("1. วิเคราะห์", variant="primary")
+                upd_check = gr.Button("เช็กอัปเดต", size="sm")
+                upd_go = gr.Button("อัปเดตเลย", variant="primary", size="sm", visible=False)
 
-            gr.Markdown("### สไตล์ซับ")
-            template = gr.Dropdown(list(TEMPLATES), value=None, label="เทมเพลต (เลือกแล้วปรับต่อได้)")
-            preview_vid = gr.Video(label="ตัวอย่างซับ (อัปเดตอัตโนมัติเมื่อปรับค่า)", height=560, autoplay=True,
-                                   loop=True, interactive=False, buttons=[])
+    with gr.Tabs() as tabs:
+        # ---------------- ① analyze
+        with gr.Tab("① วิเคราะห์", id="analyze"):
             with gr.Row():
-                font = gr.Dropdown(FONTS, value=CFG["font"], label="ฟอนต์", allow_custom_value=True)
-                size = gr.Slider(40, 150, value=CFG["caption_size"], step=2, label="ขนาดฟอนต์")
-            with gr.Row():
-                animation = gr.Dropdown(list(ANIM_LABELS), value=_label(ANIM_LABELS, CFG["animation"]),
-                                        label="เอฟเฟคตอนขึ้น")
-                text_style = gr.Radio(list(STYLE_LABELS), value=_label(STYLE_LABELS, CFG["text_style"]),
-                                      label="สไตล์ตัวอักษร")
-            with gr.Row():
-                color = gr.ColorPicker(value=CFG["font_color"], label="สีตัวอักษร")
-                outline = gr.ColorPicker(value=CFG["outline_color"], label="สีขอบ / กล่อง / แสง / เงา")
-            with gr.Row():
-                width = gr.Slider(0, 16, value=CFG["outline_width"], step=1, label="ความหนาขอบ")
-                bg_opacity = gr.Slider(0, 100, value=CFG["bg_opacity"], step=5, label="ความทึบกล่อง/เงา (%)")
-            with gr.Row():
-                keyword_fx = gr.Dropdown(list(KW_LABELS), value=_label(KW_LABELS, CFG["keyword_fx"]),
-                                         label="ไฮไลท์คีย์เวิร์ด")
-                hl = gr.ColorPicker(value=CFG["highlight_color"], label="สีคีย์เวิร์ด")
-            with gr.Row():
-                active_word = gr.Checkbox(value=CFG["active_word"], label="ไฮไลท์คำที่กำลังพูด (ทีละคำ)")
-                active_color = gr.ColorPicker(value=CFG["active_color"], label="สีคำที่กำลังพูด")
-            with gr.Row():
-                syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, label="จำนวนพยางค์ต่อบรรทัด")
-                pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
-                                label="ตำแหน่งซับ (% จากขอบล่าง: 5 ล่างสุด · 50 กลาง · 90 บน)")
+                with gr.Column(scale=2):
+                    video = gr.File(label="ไฟล์รีวิว (mp4/mov)", file_types=["video"])
+                    context = gr.Textbox(label="ข้อมูลสินค้า (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)", lines=2,
+                                         placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee")
+                    n_clips = gr.Slider(1, 8, value=4, step=1, label="จำนวนคลิป")
+                    with gr.Row():
+                        min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
+                        max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
+                    analyze_btn = gr.Button("วิเคราะห์", variant="primary", size="lg")
+                with gr.Column(scale=3):
+                    logbox = gr.Textbox(label="สถานะ", lines=16, max_lines=24, autoscroll=True)
 
-            gr.Markdown("### 2. เรนเดอร์")
-            cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)", placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
-            music = gr.File(label="เพลงประกอบ (ไม่ใส่ก็ได้ ใช้เพลงที่มีสิทธิ์ใช้)", file_types=["audio"])
-            with gr.Row():
-                subtitles = gr.Checkbox(value=True, label="ซับ")
-                use_sfx = gr.Checkbox(value=True, label="เสียงเอฟเฟค")
-                zoom = gr.Checkbox(value=True, label="ซูม")
-            render_btn = gr.Button("2. เรนเดอร์", variant="primary")
-        with gr.Column(scale=2):
-            logbox = gr.Textbox(label="สถานะ", lines=6, max_lines=14, autoscroll=True)
+        # ---------------- ② edit subtitles
+        with gr.Tab("② แก้ซับ", id="edit"):
+            gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA (ห้ามเพิ่ม/ลบแถว)")
             table = gr.Dataframe(headers=HEADERS, datatype=["str", "str", "str", "str"], interactive=True,
                                  wrap=True, static_columns=[0, 1, 2], column_widths=["18%", "14%", "12%", "56%"],
-                                 label="ซับและข้อความบนจอ — คลิกช่องขวาสุดเพื่อแก้คำผิด")
-            gallery = gr.Gallery(label="คลิปที่ได้", columns=4, height=560, object_fit="contain")
-            files = gr.Files(label="ดาวน์โหลด (mp4 + แคปชัน .txt)")
-            notes = gr.Markdown()
+                                 show_label=False, max_height=700)
+
+        # ---------------- ③ style
+        with gr.Tab("③ สไตล์ซับ", id="style"):
+            with gr.Row(equal_height=False):
+                with gr.Column(scale=3, elem_classes="compact"):
+                    with gr.Row():
+                        template = gr.Dropdown(list(TEMPLATES), value=None, label="เทมเพลต (เลือกแล้วปรับต่อได้)")
+                        font = gr.Dropdown(FONTS, value=CFG["font"], label="ฟอนต์", allow_custom_value=True)
+                    with gr.Row():
+                        animation = gr.Dropdown(list(ANIM_LABELS), value=_label(ANIM_LABELS, CFG["animation"]),
+                                                label="เอฟเฟคตอนขึ้น")
+                        size = gr.Slider(40, 150, value=CFG["caption_size"], step=2, label="ขนาดฟอนต์")
+                    text_style = gr.Radio(list(STYLE_LABELS), value=_label(STYLE_LABELS, CFG["text_style"]),
+                                          label="สไตล์ตัวอักษร")
+                    with gr.Row():
+                        color = gr.ColorPicker(value=CFG["font_color"], label="ตัวอักษร")
+                        outline = gr.ColorPicker(value=CFG["outline_color"], label="ขอบ/กล่อง/แสง/เงา")
+                        hl = gr.ColorPicker(value=CFG["highlight_color"], label="คีย์เวิร์ด")
+                        active_color = gr.ColorPicker(value=CFG["active_color"], label="คำที่กำลังพูด")
+                    with gr.Row():
+                        width = gr.Slider(0, 16, value=CFG["outline_width"], step=1, label="ความหนาขอบ")
+                        bg_opacity = gr.Slider(0, 100, value=CFG["bg_opacity"], step=5, label="ความทึบกล่อง/เงา (%)")
+                    with gr.Row():
+                        keyword_fx = gr.Dropdown(list(KW_LABELS), value=_label(KW_LABELS, CFG["keyword_fx"]),
+                                                 label="ไฮไลท์คีย์เวิร์ด")
+                        active_word = gr.Checkbox(value=CFG["active_word"], label="ไฮไลท์คำที่กำลังพูด (ทีละคำ)")
+                    with gr.Row():
+                        syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, label="พยางค์ต่อบรรทัด")
+                        pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
+                                        label="ตำแหน่ง (% จากล่าง: 5 ล่าง · 50 กลาง · 90 บน)")
+                with gr.Column(scale=2, elem_id="pv-col"):
+                    preview_vid = gr.Video(label="ตัวอย่าง (อัปเดตเองเมื่อปรับค่า)", height=640, autoplay=True,
+                                           loop=True, interactive=False, buttons=[])
+
+        # ---------------- ④ render
+        with gr.Tab("④ เรนเดอร์", id="render"):
+            with gr.Row(equal_height=False):
+                with gr.Column(scale=2):
+                    cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)",
+                                         placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
+                    music = gr.File(label="เพลงประกอบ (ไม่ใส่ก็ได้ ใช้เพลงที่มีสิทธิ์ใช้)", file_types=["audio"])
+                    with gr.Row():
+                        subtitles = gr.Checkbox(value=True, label="ซับ")
+                        use_sfx = gr.Checkbox(value=True, label="เสียงเอฟเฟค")
+                        zoom = gr.Checkbox(value=True, label="ซูม")
+                    render_btn = gr.Button("เรนเดอร์", variant="primary", size="lg")
+                    render_log = gr.Textbox(label="สถานะ", lines=8, max_lines=16, autoscroll=True)
+                with gr.Column(scale=3):
+                    gallery = gr.Gallery(label="คลิปที่ได้", columns=3, height=620, object_fit="contain")
+                    files = gr.Files(label="ดาวน์โหลด (mp4 + แคปชัน .txt)")
+                    notes = gr.Markdown()
 
     upd_check.click(check_update, None, [upd_msg, upd_go])
     upd_go.click(do_update, None, [upd_msg, upd_go]).success(None, None, None, js=RELOAD_JS)
@@ -399,7 +422,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     style_inputs = [controls[k] for k in STYLE_KEYS]
     pv_inputs = [state, video, table, *style_inputs]
     pv = dict(fn=preview, inputs=pv_inputs, outputs=preview_vid, show_progress="hidden")
-    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state],
+    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state, tabs],
                       show_progress_on=logbox).then(**pv)
     template.input(apply_template, template, style_inputs).then(**pv)
     for c in [size, syl, pos, width, bg_opacity]:
@@ -409,8 +432,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     video.change(**pv)
     demo.load(**pv)
     render_btn.click(render_all, [state, table, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
-                     [logbox, gallery, files, notes], show_progress_on=logbox)
+                     [render_log, gallery, files, notes], show_progress_on=render_log)
 
 if __name__ == "__main__":
     restarted = updater.consume_restart_flag()
-    demo.queue().launch(inbrowser=not restarted, server_port=7860, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache")])
+    demo.queue().launch(inbrowser=not restarted, server_port=7860, css=CSS, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache")])
