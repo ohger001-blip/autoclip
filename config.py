@@ -31,6 +31,9 @@ DEFAULTS = {
     # Hook label (top, first seconds) and CTA label (end)
     "hook_enabled": True, "hook_style": "box", "hook_size": 74, "hook_text_color": "#000000",
     "hook_box_color": "#FFE500", "hook_opacity": 100, "hook_pos_pct": 13, "hook_duration": 3.0, "hook_anim": "fade",
+    # Sound effects per event: a built-in name (see sfx.LABELS), a file name in sfx/, "random" or "none"
+    "sfx_level": 100, "sfx_open": "whoosh_fast", "sfx_cut": "whoosh_soft", "sfx_keyword": "pop",
+    "sfx_price": "cash", "sfx_cta": "ding", "sfx_typing": "typing",
     "cta_enabled": True, "cta_style": "box", "cta_size": 70, "cta_text_color": "#FFFFFF",
     "cta_box_color": "#EE2A2A", "cta_opacity": 100, "cta_pos_pct": 40, "cta_duration": 3.0, "cta_anim": "pop",
     # Zoom (1.0 = none). Alternating zoom hides jump cuts; punch zoom marks keyword lines.
@@ -75,7 +78,8 @@ STYLE_KEYS = ["font", "caption_size", "caption_syllables", "caption_pos_pct", "f
               "hook_enabled", "hook_style", "hook_size", "hook_text_color", "hook_box_color", "hook_opacity",
               "hook_pos_pct", "hook_duration", "hook_anim",
               "cta_enabled", "cta_style", "cta_size", "cta_text_color", "cta_box_color", "cta_opacity",
-              "cta_pos_pct", "cta_duration", "cta_anim"]
+              "cta_pos_pct", "cta_duration", "cta_anim",
+              "sfx_level", "sfx_open", "sfx_cut", "sfx_keyword", "sfx_price", "sfx_cta", "sfx_typing"]
 
 FONTS = ["Kanit", "Prompt", "Mitr", "Chakra Petch", "Bai Jamjuree", "Leelawadee UI"]
 

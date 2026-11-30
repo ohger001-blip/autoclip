@@ -4,3 +4,5 @@ settings.json
 outputs/
 cache/
 __pycache__/
+sfx/*
+!sfx/.keep

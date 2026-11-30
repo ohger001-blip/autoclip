@@ -13,6 +13,9 @@ import gradio as gr
 from config import APP_DIR, FONTS, STYLE_KEYS, TEMPLATES, load_settings, save_settings
 from highlight import select_clips
 from render import preview_clip, render_clip
+import shutil
+
+import sfx as sfxlib
 from sfx import ensure_sfx
 from transcribe import build_phrases, transcribe
 import updater
@@ -33,7 +36,11 @@ def _mmss(x):
     return f"{int(x // 60)}:{x % 60:04.1f}"
 
 
-INT_KEYS = {"caption_size", "caption_syllables", "caption_pos_pct", "outline_width", "bg_opacity",
+SFX_DIR = os.path.join(APP_DIR, "sfx")
+SFX_EVENTS = [("sfx_open", "ตอนเปิดคลิป", "open"), ("sfx_cut", "ตอนตัดข้ามท่อน", "transition"),
+              ("sfx_keyword", "ท่อนที่มีคีย์เวิร์ด", "accent"), ("sfx_price", "ท่อนพูดถึงราคา / โปร / ตัวเลข", "money"),
+              ("sfx_cta", "ตอนป้าย CTA ขึ้น", "end"), ("sfx_typing", "เสียงพิมพ์ (เฉพาะเอฟเฟคพิมพ์ดีด)", "accent")]
+INT_KEYS = {"sfx_level", "caption_size", "caption_syllables", "caption_pos_pct", "outline_width", "bg_opacity",
             "hook_size", "hook_opacity", "hook_pos_pct", "cta_size", "cta_opacity", "cta_pos_pct"}
 LABEL_STYLES = {"กล่อง": "box", "ขอบ": "outline"}
 
@@ -267,7 +274,7 @@ def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, *style_va
     by_id = {p["id"]: p for p in state["phrases"]}
     with open(os.path.join(out_dir, "selection_edited.json"), "w", encoding="utf-8") as f:
         json.dump(clips, f, ensure_ascii=False, indent=2)
-    sfx = ensure_sfx(os.path.join(APP_DIR, "sfx"), log)
+    sfx = ensure_sfx(SFX_DIR, log)
     gallery, files, notes = [], [], []
     try:
         for i, clip in enumerate(clips, 1):
@@ -299,6 +306,25 @@ def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, *style_va
         log(f"ผิดพลาด: {e}")
         log(traceback.format_exc()[-1500:])
         yield out(gallery, files, "\n\n---\n\n".join(notes))
+
+
+# ---------------------------------------------------------------- sound effects
+def play_sfx(choice, group):
+    lib = ensure_sfx(SFX_DIR)
+    return sfxlib.pick(choice, group, lib)
+
+
+def upload_sfx(files):
+    added = []
+    for f in files or []:
+        path = _path(f)
+        name = os.path.basename(path)
+        if os.path.splitext(name)[1].lower() in sfxlib.AUDIO_EXT:
+            shutil.copy2(path, os.path.join(SFX_DIR, name))
+            added.append(os.path.splitext(name)[0])
+    ch = sfxlib.choices(ensure_sfx(SFX_DIR))
+    msg = f"เพิ่มเสียงแล้ว: {', '.join(added)} (เลือกได้ในรายการ หัวข้อ 📁)" if added else "ไม่มีไฟล์เสียงที่ใช้ได้"
+    return [gr.update(choices=ch) for _ in SFX_EVENTS] + [msg, None]
 
 
 # ---------------------------------------------------------------- self-update
@@ -526,6 +552,23 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     with gr.Row():
                         cta_pos_pct = gr.Slider(2, 95, value=CFG["cta_pos_pct"], step=1, label="ตำแหน่ง (% จากขอบล่าง)")
                         cta_duration = gr.Slider(1, 8, value=CFG["cta_duration"], step=0.5, label="แสดงกี่วินาทีท้ายคลิป")
+
+                   with gr.Tab("เสียงเอฟเฟค"):
+                    sfx_level = gr.Slider(0, 150, value=CFG["sfx_level"], step=5, label="ความดังเสียงเอฟเฟครวม (%)")
+                    gr.Markdown("เลือกเสียงของแต่ละจังหวะ กด ▶ เพื่อฟัง · \"สุ่ม\" จะสุ่มเสียงในกลุ่มที่เข้ากันทุกครั้งที่เรนเดอร์")
+                    sfx_dd, sfx_btn = {}, {}
+                    _sfx_choices = sfxlib.choices(ensure_sfx(SFX_DIR))
+                    for _i in range(0, len(SFX_EVENTS), 2):
+                        with gr.Row(equal_height=False):
+                            for _key, _lab, _grp in SFX_EVENTS[_i:_i + 2]:
+                                with gr.Column(min_width=200):
+                                    sfx_dd[_key] = gr.Dropdown(_sfx_choices, value=CFG[_key], label=_lab,
+                                                               allow_custom_value=True)
+                                    sfx_btn[_key] = gr.Button("▶ ฟัง", size="sm")
+                    sfx_player = gr.Audio(label="ฟังเสียง", autoplay=True, interactive=False, buttons=[])
+                    sfx_upload = gr.File(label="เพิ่มเสียงของคุณ (.wav .mp3 ...) — ใช้เสียงที่มีสิทธิ์ใช้",
+                                         file_count="multiple", file_types=["audio"])
+                    sfx_msg = gr.Markdown("")
                 with gr.Column(scale=2, elem_id="pv-col"):
                     preview_vid = gr.Video(label="ตัวอย่าง (อัปเดตเองเมื่อปรับค่า)", height=640, autoplay=True,
                                            loop=True, interactive=False, buttons=[])
@@ -563,14 +606,22 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
         for _k, _c in zip(["enabled", "style", "size", "text_color", "box_color", "opacity", "pos_pct", "duration",
                            "anim"], _w):
             controls[f"{_p}_{_k}"] = _c
+    controls["sfx_level"] = sfx_level
+    controls.update(sfx_dd)
     style_inputs = [controls[k] for k in STYLE_KEYS]
     pv_inputs = [state, video, table, *style_inputs]
     pv = dict(fn=preview, inputs=pv_inputs, outputs=preview_vid, show_progress="hidden")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state, tabs, src_video],
                       show_progress_on=logbox).then(**pv)
     template.input(apply_template, template, style_inputs).then(**pv)
-    for c in style_inputs:
-        (c.release if isinstance(c, gr.Slider) else c.input)(**pv)
+    for k, c in zip(STYLE_KEYS, style_inputs):
+        if not k.startswith("sfx_"):
+            (c.release if isinstance(c, gr.Slider) else c.input)(**pv)
+    for _key, _lab, _grp in SFX_EVENTS:
+        _play = (lambda g: (lambda choice: play_sfx(choice, g)))(_grp)
+        sfx_btn[_key].click(_play, sfx_dd[_key], sfx_player, show_progress="hidden")
+        sfx_dd[_key].input(_play, sfx_dd[_key], sfx_player, show_progress="hidden")
+    sfx_upload.upload(upload_sfx, sfx_upload, [sfx_dd[k] for k, _, _ in SFX_EVENTS] + [sfx_msg, sfx_upload])
     video.change(**pv)
     video.change(lambda v: _path(v), video, src_video, show_progress="hidden")
     demo.load(**pv)
@@ -579,4 +630,4 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
 if __name__ == "__main__":
     restarted = updater.consume_restart_flag()
-    demo.queue().launch(inbrowser=not restarted, server_port=7860, css=CSS, head=SYNC_JS, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache")])
+    demo.queue().launch(inbrowser=not restarted, server_port=7860, css=CSS, head=SYNC_JS, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])

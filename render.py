@@ -338,19 +338,40 @@ def _ffmpeg_major():
     return int(m.group(1)) if m else 6
 
 
-def sfx_events(spans, total, sfx, use_sfx):
-    if not use_sfx:
+PRICE_RE = re.compile(r"\d|ราคา|บาท|ลด|ส่วนลด|โปร|ถูก|%|฿|คุ้ม")
+
+
+def sfx_events(spans, total, lib, cfg, use_sfx):
+    """(path, time, volume) for every sound effect, following the per-event choices in cfg."""
+    if not use_sfx or not lib:
         return []
+    import random
+
+    from sfx import pick
+
+    rng = random.Random()
+    level = cfg.get("sfx_level", 100) / 100.0
     ev = []
-    if "whoosh" in sfx:
-        ev.append((sfx["whoosh"], 0.0, 0.6))
+
+    def add(key, group, at, vol):
+        path = pick(cfg.get(key), group, lib, rng)
+        if path:
+            ev.append((path, max(0.0, at), vol * level))
+
+    add("sfx_open", "open", 0.0, 0.6)
     for sp in spans:
-        if sp["kw"] and "pop" in sfx and sp["out_s"] > 0.5:
-            ev.append((sfx["pop"], sp["out_s"], 0.7))
-        elif sp["jump"] and sp["pi"] > 0 and "whoosh" in sfx:
-            ev.append((sfx["whoosh"], max(0.0, sp["out_s"] - 0.25), 0.25))
-    if "ding" in sfx and total > 6:
-        ev.append((sfx["ding"], total - 3.0, 0.8))
+        if sp["pi"] > 0 and sp["jump"]:
+            add("sfx_cut", "transition", sp["out_s"] - 0.2, 0.35)
+        if sp["kw"] and sp["out_s"] > 0.5:
+            if PRICE_RE.search(sp["text"]):
+                add("sfx_price", "money", sp["out_s"], 0.75)
+            else:
+                add("sfx_keyword", "accent", sp["out_s"], 0.7)
+        if cfg.get("animation") == "type":
+            add("sfx_typing", "accent", sp["out_s"], 0.25)
+    cd = float(cfg.get("cta_duration", 3))
+    if cfg.get("cta_enabled", True) and total > cd + 0.5:
+        add("sfx_cta", "end", total - cd, 0.8)
     return ev
 
 
@@ -384,7 +405,7 @@ def render_clip(src, clip, by_id, out_path, work_dir, cfg, sfx, music=None,
 
     idx = n
     mix = ["[voice]"]
-    events = sfx_events(spans, total, sfx, use_sfx)
+    events = sfx_events(spans, total, sfx, cfg, use_sfx)
     if music:
         fl.append("[ac]asplit=2[voice][sc]")
     else:
@@ -393,7 +414,7 @@ def render_clip(src, clip, by_id, out_path, work_dir, cfg, sfx, music=None,
         args += ["-i", os.path.abspath(path)]
         ms = int(at * 1000)
         fl.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
-                  f"volume={vol * cfg['sfx_volume'] / 0.55:.3f},adelay={ms}|{ms}[s{idx}]")
+                  f"volume={vol:.3f},adelay={ms}|{ms}[s{idx}]")
         mix.append(f"[s{idx}]")
         idx += 1
     if music:
