@@ -4,6 +4,9 @@ import hashlib
 import json
 import os
 import site
+import subprocess
+
+import numpy as np
 
 
 def _add_cuda_dlls():
@@ -26,13 +29,24 @@ def _cache_key(path, model_size, prompt):
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _run(path, model_size, device, compute, prompt, log):
+def load_audio(path, sr=16000):
+    """Decode audio with ffmpeg into 16 kHz mono float32 (avoids PyAV version issues)."""
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(sr),
+           "-f", "s16le", "-"]
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("อ่านเสียงจากไฟล์ไม่ได้: " + r.stderr.decode("utf-8", "replace")[-300:])
+    return np.frombuffer(r.stdout, np.int16).astype(np.float32) / 32768.0
+
+
+def _run(audio, model_size, device, compute, prompt, log, progress):
     from faster_whisper import WhisperModel
 
+    progress(0.02, f"โหลดโมเดล Whisper ({device}) — ครั้งแรกต้องดาวน์โหลด ~3 GB อาจนานหลายนาที")
     log(f"โหลดโมเดล Whisper {model_size} ({device})…")
     model = WhisperModel(model_size, device=device, compute_type=compute)
     segments, info = model.transcribe(
-        path,
+        audio,
         language="th",
         word_timestamps=True,
         vad_filter=True,
@@ -40,18 +54,21 @@ def _run(path, model_size, device, compute, prompt, log):
         initial_prompt=prompt or None,
         condition_on_previous_text=False,
     )
+    total = max(info.duration, 1.0)
     words = []
     last_report = 0
     for seg in segments:
         for w in seg.words or []:
             words.append({"s": round(w.start, 3), "e": round(w.end, 3), "t": w.word, "seg": seg.id})
+        progress(min(seg.end / total, 1.0), f"ถอดเสียง {seg.end / 60:.1f} / {total / 60:.1f} นาที")
         if seg.end - last_report > 60:
             last_report = seg.end
-            log(f"  ถอดเสียงถึงนาทีที่ {seg.end / 60:.1f} / {info.duration / 60:.1f}")
+            log(f"  ถอดเสียงถึงนาทีที่ {seg.end / 60:.1f} / {total / 60:.1f}")
     return words
 
 
-def transcribe(path, cache_dir, model_size="large-v3", prompt="", log=print):
+def transcribe(path, cache_dir, model_size="large-v3", prompt="", log=print, progress=None):
+    progress = progress or (lambda frac, desc="": None)
     os.makedirs(cache_dir, exist_ok=True)
     cache = os.path.join(cache_dir, _cache_key(path, model_size, prompt) + ".json")
     if os.path.exists(cache):
@@ -59,12 +76,14 @@ def transcribe(path, cache_dir, model_size="large-v3", prompt="", log=print):
         with open(cache, encoding="utf-8") as f:
             return json.load(f)
 
+    progress(0.0, "แยกเสียงจากวิดีโอ…")
+    audio = load_audio(path)
     _add_cuda_dlls()
     try:
-        words = _run(path, model_size, "cuda", "float16", prompt, log)
+        words = _run(audio, model_size, "cuda", "float16", prompt, log, progress)
     except Exception as e:  # missing CUDA/cuDNN → fall back to CPU
-        log(f"ใช้ GPU ไม่ได้ ({str(e)[:120]}) → เปลี่ยนไปใช้ CPU (ช้ากว่า)")
-        words = _run(path, model_size, "cpu", "int8", prompt, log)
+        log(f"ใช้ GPU ไม่ได้ ({str(e)[:160]}) → เปลี่ยนไปใช้ CPU (ช้ากว่า 5–10 เท่า)")
+        words = _run(audio, model_size, "cpu", "int8", prompt, log, progress)
 
     with open(cache, "w", encoding="utf-8") as f:
         json.dump(words, f, ensure_ascii=False)

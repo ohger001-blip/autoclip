@@ -75,7 +75,7 @@ def _apply_table(state, table):
 
 
 # ---------------------------------------------------------------- step 1
-def analyze(video, context, n_clips, min_s, max_s):
+def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
     logs = []
 
     def log(msg):
@@ -98,7 +98,8 @@ def analyze(video, context, n_clips, min_s, max_s):
     try:
         log("1/2 ถอดเสียงภาษาไทย…")
         yield out()
-        words = transcribe(src, os.path.join(APP_DIR, "cache"), CFG["whisper_model"], context, log)
+        words = transcribe(src, os.path.join(APP_DIR, "cache"), CFG["whisper_model"], context, log,
+                           lambda f, d="": progress(0.85 * f, desc=d))
         phrases = build_phrases(words)
         if not phrases:
             log("ไม่พบเสียงพูดในคลิปนี้")
@@ -106,6 +107,7 @@ def analyze(video, context, n_clips, min_s, max_s):
             return
         log(f"ได้ {len(words)} คำ / {len(phrases)} ท่อน")
         log("2/2 ให้ Claude เลือกท่อนไฮไลท์…")
+        progress(0.88, desc="Claude กำลังอ่านบทและเลือกท่อนไฮไลท์ (ประมาณ 30–90 วินาที)")
         yield out()
         sel = select_clips(phrases, int(n_clips), int(min_s), int(max_s), context, CFG["claude_model"], log)
         if not sel["clips"]:
@@ -120,6 +122,7 @@ def analyze(video, context, n_clips, min_s, max_s):
         by_id = {p["id"]: p for p in phrases}
         data, rows = _table(sel, by_id)
         state = {"src": src, "out_dir": out_dir, "phrases": phrases, "sel": sel, "rows": rows}
+        progress(1.0, desc="เสร็จ")
         log("เสร็จ → ตรวจ/แก้ซับในตาราง ปรับสไตล์ซับ แล้วกด '2. เรนเดอร์'")
         yield out(data, state)
     except Exception as e:
@@ -153,7 +156,8 @@ def preview(state, video, table, size, syl, pos, color, outline, width, hl):
 
 
 # ---------------------------------------------------------------- step 2
-def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, size, syl, pos, color, outline, width, hl):
+def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, size, syl, pos, color, outline, width, hl,
+               progress=gr.Progress()):
     logs = []
 
     def log(msg):
@@ -188,6 +192,7 @@ def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, size, syl
                 clip["cta_text"] = cta_all.strip()
             out_path = os.path.join(out_dir, f"clip{i:02d}.mp4")
             log(f"เรนเดอร์คลิป {i}/{len(clips)}: {clip['title']}")
+            progress((i - 1) / len(clips), desc=f"เรนเดอร์คลิป {i}/{len(clips)}")
             yield out(gallery, files, "\n\n---\n\n".join(notes))
             try:
                 dur = render_clip(src, clip, by_id, out_path, os.path.join(out_dir, f"_work{i:02d}"), cfg, sfx,
