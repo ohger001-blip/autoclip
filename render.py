@@ -211,7 +211,19 @@ def build_ass(clip, spans, total, cfg, subtitles=True):
     aa = _aa(cfg.get("bg_opacity", 70))
     anim = cfg.get("animation", "pop")
     cap_mv = int(H * cfg.get("caption_pos_pct", 25) / 100)
-    cta_mv = cap_mv + 300 if cap_mv < H * 0.45 else max(200, cap_mv - 300)
+    # hook (top label) and CTA (end label)
+    hook_mv = int(H * cfg.get("hook_pos_pct", 13) / 100)
+    cta_mv = int(H * cfg.get("cta_pos_pct", 40) / 100)
+
+    def label_style(name, prefix, align, mv):
+        tc = hex_to_ass(cfg.get(prefix + "_text_color"), "&H00000000")
+        bc = hex_to_ass(cfg.get(prefix + "_box_color"), "&H0000E5FF")
+        fs = int(cfg.get(prefix + "_size", 74))
+        if cfg.get(prefix + "_style", "box") == "box":
+            return (f"Style: {name},{font},{fs},{tc},{tc},{_with_alpha(bc, _aa(cfg.get(prefix + '_opacity', 100)))},"
+                    f"&H00000000,-1,0,0,0,100,100,0,0,3,{max(8, fs // 4)},0,{align},90,90,{mv},1")
+        return (f"Style: {name},{font},{fs},{tc},{tc},{bc},&H80000000,-1,0,0,0,100,100,0,0,1,"
+                f"{max(4, fs // 12)},3,{align},90,90,{mv},1")
     keywords = [k for k in clip.get("keywords", []) if k]
 
     # style -> BorderStyle, Outline, Shadow, OutlineColour, BackColour, extra per-line tags
@@ -235,8 +247,8 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,{font},{size},{c['fc']},{c['fc']},{occ},{bcc},-1,0,0,0,100,100,0,0,{bs},{bw},{sh},2,70,70,{cap_mv},1
-Style: Hook,{font},74,&H00000000,&H00000000,&H0000E5FF,&H00000000,-1,0,0,0,100,100,0,0,3,20,0,8,90,90,250,1
-Style: Cta,{font},70,&H00FFFFFF,&H00FFFFFF,&H002A2AEE,&H00000000,-1,0,0,0,100,100,0,0,3,20,0,2,90,90,{cta_mv},1
+{label_style("Hook", "hook", 8, hook_mv)}
+{label_style("Cta", "cta", 2, cta_mv)}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -276,13 +288,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     ev.append(f"Dialogue: 1,{_ass_time(t)},{_ass_time(t + d)},Cap,,0,0,0,,"
                               f"{{{lead}}}{_line(tk, kw, cfg, c)}")
                 t += d
-    pop = r"{\fscx78\fscy78\t(0,90,\fscx106\fscy106)\t(90,160,\fscx100\fscy100)}"
     hook = (clip.get("hook_text") or "").strip()
-    if hook:
-        ev.append(f"Dialogue: 2,{_ass_time(0)},{_ass_time(min(3.0, total))},Hook,,0,0,0,,{{\\fad(150,200)}}{_esc(hook)}")
+    if hook and cfg.get("hook_enabled", True):
+        hd = min(float(cfg.get("hook_duration", 3)), total)
+        tags = _anim(cfg.get("hook_anim", "fade"), W // 2, hook_mv) or r"\fad(150,0)"
+        if r"\fad" not in tags:
+            tags += r"\fad(0,200)"
+        ev.append(f"Dialogue: 2,{_ass_time(0)},{_ass_time(hd)},Hook,,0,0,0,,{{{tags}}}{_esc(hook)}")
     cta = (clip.get("cta_text") or "").strip()
-    if cta and total > 6:
-        ev.append(f"Dialogue: 2,{_ass_time(total - 3.0)},{_ass_time(total)},Cta,,0,0,0,,{{\\fad(200,0)}}{pop}{_esc(cta)}")
+    cd = float(cfg.get("cta_duration", 3))
+    if cta and cfg.get("cta_enabled", True) and total > cd + 0.5:
+        tags = _anim(cfg.get("cta_anim", "pop"), W // 2, H - cta_mv) or r"\fad(200,0)"
+        ev.append(f"Dialogue: 2,{_ass_time(total - cd)},{_ass_time(total)},Cta,,0,0,0,,{{{tags}}}{_esc(cta)}")
     return head + "\n".join(ev) + "\n"
 
 
@@ -425,13 +442,15 @@ def _preview_bg(src, at, cfg, work_dir):
     return bg
 
 
-def preview_clip(src, at, sample_clip, cfg, out_mp4, work_dir, seconds=4.0):
+def preview_clip(src, at, sample_clip, cfg, out_mp4, work_dir, seconds=5.0):
     """Short looping MP4 that shows the current subtitle style and animation."""
     os.makedirs(work_dir, exist_ok=True)
     bg = _preview_bg(src, at, cfg, work_dir)
     spans = [{"pi": 0, "out_s": 0.0, "out_e": seconds, "text": sample_clip["text"], "kw": False, "jump": False}]
-    clip = {"keywords": sample_clip.get("keywords", []), "hook_text": sample_clip.get("hook_text", ""), "cta_text": ""}
-    ass = build_ass(clip, spans, seconds, cfg).replace(r"{\fad(150,200)}", "")
+    clip = {"keywords": sample_clip.get("keywords", []), "hook_text": sample_clip.get("hook_text", ""),
+            "cta_text": sample_clip.get("cta_text", "")}
+    pcfg = {**cfg, "hook_duration": min(float(cfg.get("hook_duration", 3)), 2.6), "cta_duration": 2.0}
+    ass = build_ass(clip, spans, seconds, pcfg)
     with open(os.path.join(work_dir, "preview.ass"), "w", encoding="utf-8") as f:
         f.write(ass)
     _copy_fonts(work_dir)

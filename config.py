@@ -28,6 +28,11 @@ DEFAULTS = {
     "keyword_fx": "color_pop",   # none | color | color_big | color_pop
     "active_word": False,        # highlight the word being spoken
     "active_color": "#3DFF6E",
+    # Hook label (top, first seconds) and CTA label (end)
+    "hook_enabled": True, "hook_style": "box", "hook_size": 74, "hook_text_color": "#000000",
+    "hook_box_color": "#FFE500", "hook_opacity": 100, "hook_pos_pct": 13, "hook_duration": 3.0, "hook_anim": "fade",
+    "cta_enabled": True, "cta_style": "box", "cta_size": 70, "cta_text_color": "#FFFFFF",
+    "cta_box_color": "#EE2A2A", "cta_opacity": 100, "cta_pos_pct": 40, "cta_duration": 3.0, "cta_anim": "pop",
     # Zoom (1.0 = none). Alternating zoom hides jump cuts; punch zoom marks keyword lines.
     "zoom_alt": 1.08,
     "zoom_punch": 1.16,
@@ -66,7 +71,11 @@ def load_settings():
 
 STYLE_KEYS = ["font", "caption_size", "caption_syllables", "caption_pos_pct", "font_color", "outline_color",
               "outline_width", "highlight_color", "text_style", "bg_opacity", "animation", "keyword_fx",
-              "active_word", "active_color"]
+              "active_word", "active_color",
+              "hook_enabled", "hook_style", "hook_size", "hook_text_color", "hook_box_color", "hook_opacity",
+              "hook_pos_pct", "hook_duration", "hook_anim",
+              "cta_enabled", "cta_style", "cta_size", "cta_text_color", "cta_box_color", "cta_opacity",
+              "cta_pos_pct", "cta_duration", "cta_anim"]
 
 FONTS = ["Kanit", "Prompt", "Mitr", "Chakra Petch", "Bai Jamjuree", "Leelawadee UI"]
 
