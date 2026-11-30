@@ -342,7 +342,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
     style_inputs = [size, syl, pos, color, outline, width, hl]
     pv_inputs = [state, video, table, *style_inputs]
-    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state]).then(
+    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state],
+                      show_progress_on=logbox).then(
         preview, pv_inputs, preview_img, show_progress="hidden")
     for c in [size, syl, pos, width]:
         c.release(preview, pv_inputs, preview_img, show_progress="hidden")
@@ -351,7 +352,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     video.change(preview, pv_inputs, preview_img, show_progress="hidden")
     demo.load(preview, pv_inputs, preview_img, show_progress="hidden")
     render_btn.click(render_all, [state, table, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
-                     [logbox, gallery, files, notes])
+                     [logbox, gallery, files, notes], show_progress_on=logbox)
 
 if __name__ == "__main__":
     restarted = updater.consume_restart_flag()

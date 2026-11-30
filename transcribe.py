@@ -39,12 +39,19 @@ def load_audio(path, sr=16000):
     return np.frombuffer(r.stdout, np.int16).astype(np.float32) / 32768.0
 
 
+_MODELS = {}  # keep the loaded model in memory between runs
+
+
 def _run(audio, model_size, device, compute, prompt, log, progress):
     from faster_whisper import WhisperModel
 
-    progress(0.02, f"โหลดโมเดล Whisper ({device}) — ครั้งแรกต้องดาวน์โหลด ~3 GB อาจนานหลายนาที")
-    log(f"โหลดโมเดล Whisper {model_size} ({device})…")
-    model = WhisperModel(model_size, device=device, compute_type=compute)
+    key = (model_size, device, compute)
+    if key not in _MODELS:
+        progress(0.02, f"โหลดโมเดล Whisper ({device}) — ครั้งแรกต้องดาวน์โหลด ~3 GB อาจนานหลายนาที")
+        log(f"โหลดโมเดล Whisper {model_size} ({device})…")
+        _MODELS[key] = WhisperModel(model_size, device=device, compute_type=compute)
+    model = _MODELS[key]
+    progress(0.04, "เริ่มถอดเสียง…")
     segments, info = model.transcribe(
         audio,
         language="th",
