@@ -1,0 +1,16 @@
+{
+  "font": "Leelawadee UI",
+  "caption_size": 86,
+  "caption_syllables": 6,
+  "caption_pos_pct": 25,
+  "font_color": "#FFFFFF",
+  "outline_color": "#000000",
+  "outline_width": 7,
+  "highlight_color": "#FFE500",
+  "zoom_alt": 1.08,
+  "zoom_punch": 1.16,
+  "music_volume": 0.10,
+  "sfx_volume": 0.55,
+  "whisper_model": "large-v3",
+  "claude_model": "claude-sonnet-5-5"
+}

@@ -1,0 +1,307 @@
+"""AutoClip — local web UI: drop a product review, get affiliate-ready short clips.
+
+Flow: 1) วิเคราะห์ (transcribe + Claude picks clips) → edit subtitles in the table → 2) เรนเดอร์.
+"""
+import json
+import os
+import re
+import time
+import traceback
+
+import gradio as gr
+
+from config import APP_DIR, STYLE_KEYS, load_settings, save_settings
+from highlight import select_clips
+from render import preview_frame, render_clip
+from sfx import ensure_sfx
+from transcribe import build_phrases, transcribe
+import updater
+
+CFG = load_settings()
+HEADERS = ["คลิป", "ชนิด", "เวลาในคลิปต้นฉบับ", "ข้อความ (แก้ได้)"]
+
+
+def _safe(name):
+    return re.sub(r"[^\w\-]+", "_", name)[:40] or "video"
+
+
+def _path(f):
+    return None if not f else (f if isinstance(f, str) else f.name)
+
+
+def _mmss(x):
+    return f"{int(x // 60)}:{int(x % 60):02d}"
+
+
+def _style(size, syl, pos, color, outline, width, hl):
+    return {"caption_size": int(size), "caption_syllables": int(syl), "caption_pos_pct": int(pos),
+            "font_color": color, "outline_color": outline, "outline_width": int(width), "highlight_color": hl}
+
+
+def _table(sel, by_id):
+    """Flatten clips into editable rows; `rows` remembers what each row maps back to."""
+    data, rows = [], []
+    for ci, c in enumerate(sel["clips"]):
+        label = f"{ci + 1}. {c['title']}"
+        data.append([label, "ฮุก (ป้ายบน)", "", c.get("hook_text", "")])
+        rows.append((ci, "hook", None))
+        data.append([label, "คีย์เวิร์ด (คั่นด้วย ,)", "", ", ".join(c.get("keywords", []))])
+        rows.append((ci, "keywords", None))
+        for pi, ph in enumerate(c["phrases"]):
+            p = by_id[ph["id"]]
+            data.append([label, f"ซับ {pi + 1}", f"{_mmss(p['s'])}–{_mmss(p['e'])}", ph["text"]])
+            rows.append((ci, "sub", pi))
+        data.append([label, "CTA (ป้ายท้าย)", "", c.get("cta_text", "")])
+        rows.append((ci, "cta", None))
+    return data, rows
+
+
+def _apply_table(state, table):
+    texts = [str(x) if x is not None else "" for x in table.iloc[:, 3].tolist()]
+    if len(texts) != len(state["rows"]):
+        raise ValueError("จำนวนแถวในตารางไม่ตรงกับตอนวิเคราะห์ (อย่าเพิ่มหรือลบแถว) กดวิเคราะห์ใหม่อีกครั้ง")
+    clips = json.loads(json.dumps(state["sel"]["clips"]))
+    for (ci, kind, pi), text in zip(state["rows"], texts):
+        text = text.strip()
+        if kind == "hook":
+            clips[ci]["hook_text"] = text
+        elif kind == "cta":
+            clips[ci]["cta_text"] = text
+        elif kind == "keywords":
+            clips[ci]["keywords"] = [k.strip() for k in text.split(",") if k.strip()]
+        elif kind == "sub":
+            clips[ci]["phrases"][pi]["text"] = text
+    return clips
+
+
+# ---------------------------------------------------------------- step 1
+def analyze(video, context, n_clips, min_s, max_s):
+    logs = []
+
+    def log(msg):
+        logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def out(table=None, state=None):
+        return "\n".join(logs), (table if table is not None else gr.update()), state
+
+    src = _path(video)
+    if not src:
+        log("ยังไม่ได้ใส่ไฟล์วิดีโอ")
+        yield out()
+        return
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        log("ไม่พบ ANTHROPIC_API_KEY ในไฟล์ .env")
+        yield out()
+        return
+    if min_s > max_s:
+        min_s, max_s = max_s, min_s
+    try:
+        log("1/2 ถอดเสียงภาษาไทย…")
+        yield out()
+        words = transcribe(src, os.path.join(APP_DIR, "cache"), CFG["whisper_model"], context, log)
+        phrases = build_phrases(words)
+        if not phrases:
+            log("ไม่พบเสียงพูดในคลิปนี้")
+            yield out()
+            return
+        log(f"ได้ {len(words)} คำ / {len(phrases)} ท่อน")
+        log("2/2 ให้ Claude เลือกท่อนไฮไลท์…")
+        yield out()
+        sel = select_clips(phrases, int(n_clips), int(min_s), int(max_s), context, CFG["claude_model"], log)
+        if not sel["clips"]:
+            log("Claude ไม่ได้เลือกคลิปใดเลย ลองปรับความยาวหรือจำนวนคลิป")
+            yield out()
+            return
+        name = _safe(os.path.splitext(os.path.basename(src))[0])
+        out_dir = os.path.join(APP_DIR, "outputs", f"{name}_{time.strftime('%Y%m%d-%H%M%S')}")
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "selection.json"), "w", encoding="utf-8") as f:
+            json.dump(sel, f, ensure_ascii=False, indent=2)
+        by_id = {p["id"]: p for p in phrases}
+        data, rows = _table(sel, by_id)
+        state = {"src": src, "out_dir": out_dir, "phrases": phrases, "sel": sel, "rows": rows}
+        log("เสร็จ → ตรวจ/แก้ซับในตาราง ปรับสไตล์ซับ แล้วกด '2. เรนเดอร์'")
+        yield out(data, state)
+    except Exception as e:
+        log(f"ผิดพลาด: {e}")
+        log(traceback.format_exc()[-1500:])
+        yield out()
+
+
+# ---------------------------------------------------------------- preview
+def preview(state, video, table, size, syl, pos, color, outline, width, hl):
+    cfg = {**CFG, **_style(size, syl, pos, color, outline, width, hl)}
+    sample = {"text": "ตัวอย่างซับ ราคาแค่ 990 บาท คุ้มมาก", "keywords": ["990"]}
+    at = 1.0
+    src = state["src"] if state else _path(video)
+    if not src:
+        raise gr.Error("ใส่ไฟล์วิดีโอก่อน")
+    if state:
+        try:
+            clips = _apply_table(state, table)
+            ph = clips[0]["phrases"][0]
+            by_id = {p["id"]: p for p in state["phrases"]}
+            sample = {"text": ph["text"], "keywords": clips[0].get("keywords", [])}
+            at = by_id[ph["id"]]["s"] + 0.3
+        except Exception:
+            pass
+    work = os.path.join(APP_DIR, "cache", "_preview")
+    try:
+        return preview_frame(src, at, sample, cfg, os.path.join(work, f"preview_{int(time.time())}.png"), work)
+    except Exception as e:
+        raise gr.Error(f"สร้างตัวอย่างไม่สำเร็จ: {str(e)[:300]}")
+
+
+# ---------------------------------------------------------------- step 2
+def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, size, syl, pos, color, outline, width, hl):
+    logs = []
+
+    def log(msg):
+        logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def out(gallery=None, files=None, notes=""):
+        return "\n".join(logs), gallery or [], files or [], notes
+
+    if not state:
+        log("กด '1. วิเคราะห์' ก่อน")
+        yield out()
+        return
+    style = _style(size, syl, pos, color, outline, width, hl)
+    save_settings(style)
+    cfg = {**CFG, **style}
+    try:
+        clips = _apply_table(state, table)
+    except Exception as e:
+        log(str(e))
+        yield out()
+        return
+
+    src, out_dir = state["src"], state["out_dir"]
+    by_id = {p["id"]: p for p in state["phrases"]}
+    with open(os.path.join(out_dir, "selection_edited.json"), "w", encoding="utf-8") as f:
+        json.dump(clips, f, ensure_ascii=False, indent=2)
+    sfx = ensure_sfx(os.path.join(APP_DIR, "sfx"), log)
+    gallery, files, notes = [], [], []
+    try:
+        for i, clip in enumerate(clips, 1):
+            if cta_all.strip():
+                clip["cta_text"] = cta_all.strip()
+            out_path = os.path.join(out_dir, f"clip{i:02d}.mp4")
+            log(f"เรนเดอร์คลิป {i}/{len(clips)}: {clip['title']}")
+            yield out(gallery, files, "\n\n---\n\n".join(notes))
+            try:
+                dur = render_clip(src, clip, by_id, out_path, os.path.join(out_dir, f"_work{i:02d}"), cfg, sfx,
+                                  _path(music), subtitles, use_sfx, zoom, log)
+            except Exception as e:
+                log(f"  คลิป {i} เรนเดอร์ไม่สำเร็จ: {e}")
+                continue
+            tags = " ".join(h if h.startswith("#") else "#" + h for h in clip.get("hashtags", []))
+            post = f"{clip.get('caption', '')}\n\n{tags}".strip()
+            with open(out_path.replace(".mp4", ".txt"), "w", encoding="utf-8") as f:
+                f.write(post + "\n")
+            gallery.append((out_path, f"{i}. {clip['title']} ({dur:.0f}s)"))
+            files += [out_path, out_path.replace(".mp4", ".txt")]
+            notes.append(f"**คลิป {i} — {clip['title']}** · {dur:.0f} วิ · มุมขาย: {clip.get('angle', '-')}\n\n{post}")
+            log(f"  ✓ เสร็จ ({dur:.0f} วิ)")
+            yield out(gallery, files, "\n\n---\n\n".join(notes))
+        log(f"เสร็จทั้งหมด · ไฟล์อยู่ที่ {out_dir}")
+        log("แก้ซับเพิ่มได้ในตาราง แล้วกดเรนเดอร์ซ้ำ (ไม่ต้องวิเคราะห์ใหม่)")
+        yield out(gallery, files, "\n\n---\n\n".join(notes))
+    except Exception as e:
+        log(f"ผิดพลาด: {e}")
+        log(traceback.format_exc()[-1500:])
+        yield out(gallery, files, "\n\n---\n\n".join(notes))
+
+
+# ---------------------------------------------------------------- self-update
+def check_update():
+    try:
+        has, loc, rem, changelog = updater.check(CFG)
+    except Exception as e:
+        return f"เช็กอัปเดตไม่ได้: {str(e)[:200]}", gr.update(visible=False)
+    if not has:
+        return f"ใช้เวอร์ชันล่าสุดอยู่แล้ว (v{loc})", gr.update(visible=False)
+    return (f"**มีเวอร์ชันใหม่ v{rem}** (ตอนนี้ v{loc})\n\n{changelog[:3000]}", gr.update(visible=True))
+
+
+def auto_check():
+    msg, btn = check_update()
+    return msg, btn, gr.update(open=msg.startswith("**มีเวอร์ชันใหม่"))
+
+
+def do_update():
+    logs = []
+    try:
+        updater.apply(CFG, logs.append)
+        updater.restart_soon()
+        logs.append("กำลังรีสตาร์ทโปรแกรม… รอประมาณ 10–20 วินาที แล้วกดรีเฟรชหน้านี้ (F5)")
+    except Exception as e:
+        logs.append(f"อัปเดตไม่สำเร็จ: {e}")
+    return "\n\n".join(logs), gr.update(visible=False)
+
+
+# ---------------------------------------------------------------- UI
+with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as demo:
+    state = gr.State(None)
+    gr.Markdown(f"## AutoClip — ตัดคลิปรีวิวสินค้าเป็นคลิปสั้นอัตโนมัติ  ·  v{updater.local_version()}")
+    with gr.Accordion("อัปเดตโปรแกรม", open=False) as upd_box:
+        upd_msg = gr.Markdown("")
+        with gr.Row():
+            upd_check = gr.Button("เช็กอัปเดต", size="sm")
+            upd_go = gr.Button("อัปเดตเลย", variant="primary", size="sm", visible=False)
+    with gr.Row():
+        with gr.Column(scale=1):
+            gr.Markdown("### 1. วิเคราะห์")
+            video = gr.File(label="ไฟล์รีวิว (mp4/mov)", file_types=["video"])
+            context = gr.Textbox(label="ข้อมูลสินค้า (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)",
+                                 placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee", lines=2)
+            n_clips = gr.Slider(1, 8, value=4, step=1, label="จำนวนคลิป")
+            with gr.Row():
+                min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
+                max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
+            analyze_btn = gr.Button("1. วิเคราะห์", variant="primary")
+
+            gr.Markdown("### สไตล์ซับ")
+            with gr.Row():
+                size = gr.Slider(40, 150, value=CFG["caption_size"], step=2, label="ขนาดฟอนต์")
+                syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, label="จำนวนพยางค์ต่อบรรทัด")
+            pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
+                            label="ตำแหน่งซับ (% ความสูงจากขอบล่าง: 5 = ล่างสุด, 50 = กลางจอ, 90 = บน)")
+            with gr.Row():
+                color = gr.ColorPicker(value=CFG["font_color"], label="สีตัวอักษร")
+                outline = gr.ColorPicker(value=CFG["outline_color"], label="สีขอบ")
+                hl = gr.ColorPicker(value=CFG["highlight_color"], label="สีคีย์เวิร์ด")
+            width = gr.Slider(0, 16, value=CFG["outline_width"], step=1, label="ความหนาขอบ (0 = ไม่มีขอบ)")
+            preview_btn = gr.Button("ดูตัวอย่างซับ")
+            preview_img = gr.Image(label="ตัวอย่าง", height=480, interactive=False)
+
+            gr.Markdown("### 2. เรนเดอร์")
+            cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)", placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
+            music = gr.File(label="เพลงประกอบ (ไม่ใส่ก็ได้ ใช้เพลงที่มีสิทธิ์ใช้)", file_types=["audio"])
+            with gr.Row():
+                subtitles = gr.Checkbox(value=True, label="ซับ")
+                use_sfx = gr.Checkbox(value=True, label="เสียงเอฟเฟค")
+                zoom = gr.Checkbox(value=True, label="ซูม")
+            render_btn = gr.Button("2. เรนเดอร์", variant="primary")
+        with gr.Column(scale=2):
+            logbox = gr.Textbox(label="สถานะ", lines=6, max_lines=14, autoscroll=True)
+            table = gr.Dataframe(headers=HEADERS, datatype=["str", "str", "str", "str"], interactive=True,
+                                 wrap=True, static_columns=[0, 1, 2], column_widths=["18%", "14%", "12%", "56%"],
+                                 label="ซับและข้อความบนจอ — คลิกช่องขวาสุดเพื่อแก้คำผิด")
+            gallery = gr.Gallery(label="คลิปที่ได้", columns=4, height=560, object_fit="contain")
+            files = gr.Files(label="ดาวน์โหลด (mp4 + แคปชัน .txt)")
+            notes = gr.Markdown()
+
+    upd_check.click(check_update, None, [upd_msg, upd_go])
+    upd_go.click(do_update, None, [upd_msg, upd_go])
+    demo.load(auto_check, None, [upd_msg, upd_go, upd_box])
+
+    style_inputs = [size, syl, pos, color, outline, width, hl]
+    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state])
+    preview_btn.click(preview, [state, video, table, *style_inputs], preview_img)
+    render_btn.click(render_all, [state, table, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
+                     [logbox, gallery, files, notes])
+
+if __name__ == "__main__":
+    restarted = updater.consume_restart_flag()
+    demo.queue().launch(inbrowser=not restarted, server_port=7860, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache")])

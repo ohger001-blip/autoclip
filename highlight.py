@@ -1,0 +1,92 @@
+"""Ask Claude to pick affiliate-ready short clips from a review transcript."""
+import anthropic
+
+TOOL = {
+    "name": "submit_clips",
+    "description": "Submit the short clips cut from the product review.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "product": {"type": "string", "description": "Product name as spoken in the review"},
+            "clips": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "Short internal name for the clip (Thai)"},
+                        "angle": {"type": "string", "description": "Selling angle, e.g. price, problem-solution, demo, comparison"},
+                        "hook_text": {"type": "string", "description": "On-screen hook shown in the first 3 s, max ~30 Thai chars"},
+                        "phrases": {
+                            "type": "array",
+                            "description": "Phrases in PLAY order. The first phrase must be a strong hook.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "integer"},
+                                    "text": {"type": "string", "description": "Corrected subtitle text for this phrase: fix mis-heard words and product names, remove fillers. Keep the same meaning; do not add words that were not spoken."},
+                                },
+                                "required": ["id", "text"],
+                            },
+                        },
+                        "keywords": {"type": "array", "items": {"type": "string"}, "description": "2-6 words to highlight in subtitles (price, discount, key benefit, product name)"},
+                        "cta_text": {"type": "string", "description": "End-screen call to action, max ~25 Thai chars"},
+                        "caption": {"type": "string", "description": "Post caption in Thai, 1-3 sentences, with a soft CTA"},
+                        "hashtags": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["title", "hook_text", "phrases", "keywords", "cta_text", "caption", "hashtags"],
+                },
+            },
+        },
+        "required": ["product", "clips"],
+    },
+}
+
+SYSTEM = """You are a senior short-form video editor for Thai affiliate marketing (TikTok Shop, Shopee Video, Reels, Shorts).
+You receive a talking-head product review transcript split into numbered phrases with source timestamps.
+Cut it into separate short clips that make people buy.
+
+Rules:
+- Each clip stands alone: hook in the first 2-3 seconds, then benefit/proof, then a natural ending (price, verdict or recommendation).
+- You MAY reorder phrases inside a clip (e.g. open with the strongest line), but each phrase must still make sense where you put it.
+- When the reviewer repeated or restarted a sentence (retake), keep only the best, complete take.
+- Skip greetings, channel intros, off-topic talk, and phrases that trail off unfinished.
+- Give each clip a different selling angle; avoid reusing the same phrases across clips where possible.
+- Respect the duration target using the given timestamps (sum of phrase durations).
+- Never invent claims, prices or promotions that were not spoken. Subtitle text corrects spelling only.
+- Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists."""
+
+
+def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print):
+    lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
+    user = (
+        f"Product context from the seller (may be empty): {context or '-'}\n\n"
+        f"Make {n_clips} clips, each {min_s}-{max_s} seconds long.\n\n"
+        f"Transcript phrases:\n{lines}"
+    )
+    log(f"ส่งบทพูด {len(phrases)} ท่อนให้ Claude เลือกไฮไลท์…")
+    client = anthropic.Anthropic()
+    resp = client.messages.create(
+        model=model,
+        max_tokens=16000,
+        system=SYSTEM,
+        tools=[TOOL],
+        tool_choice={"type": "tool", "name": "submit_clips"},
+        messages=[{"role": "user", "content": user}],
+    )
+    data = next(b.input for b in resp.content if b.type == "tool_use")
+
+    by_id = {p["id"]: p for p in phrases}
+    clips = []
+    for c in data.get("clips", []):
+        seen, kept = set(), []
+        for ph in c.get("phrases", []):
+            pid = ph.get("id")
+            if pid in by_id and pid not in seen:
+                seen.add(pid)
+                kept.append({"id": pid, "text": (ph.get("text") or by_id[pid]["text"]).strip()})
+        if kept:
+            c["phrases"] = kept
+            c["duration"] = round(sum(by_id[p["id"]]["e"] - by_id[p["id"]]["s"] for p in kept), 1)
+            clips.append(c)
+    log(f"Claude เลือกได้ {len(clips)} คลิป: " + ", ".join(f"{c['title']} ({c['duration']}s)" for c in clips))
+    return {"product": data.get("product", ""), "clips": clips}
