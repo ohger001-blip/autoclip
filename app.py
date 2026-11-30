@@ -10,9 +10,9 @@ import traceback
 
 import gradio as gr
 
-from config import APP_DIR, STYLE_KEYS, load_settings, save_settings
+from config import APP_DIR, FONTS, STYLE_KEYS, TEMPLATES, load_settings, save_settings
 from highlight import select_clips
-from render import preview_frame, render_clip
+from render import preview_clip, render_clip
 from sfx import ensure_sfx
 from transcribe import build_phrases, transcribe
 import updater
@@ -33,9 +33,46 @@ def _mmss(x):
     return f"{int(x // 60)}:{int(x % 60):02d}"
 
 
-def _style(size, syl, pos, color, outline, width, hl):
-    return {"caption_size": int(size), "caption_syllables": int(syl), "caption_pos_pct": int(pos),
-            "font_color": color, "outline_color": outline, "outline_width": int(width), "highlight_color": hl}
+INT_KEYS = {"caption_size", "caption_syllables", "caption_pos_pct", "outline_width", "bg_opacity"}
+
+ANIM_LABELS = {"ไม่มี": "none", "เด้ง (Pop)": "pop", "เด้งดึ๋ง (Bounce)": "bounce", "ลอยขึ้น (Slide up)": "slide",
+               "ค่อย ๆ ปรากฏ (Fade)": "fade", "ซูมเข้า (Zoom)": "zoom", "พิมพ์ดีด (Typewriter)": "type"}
+STYLE_LABELS = {"ขอบ": "outline", "กล่องพื้นหลัง": "box", "เรืองแสง": "glow", "เงานุ่ม": "shadow"}
+KW_LABELS = {"ไม่ไฮไลท์": "none", "เปลี่ยนสี": "color", "เปลี่ยนสี + ใหญ่ขึ้น": "color_big",
+             "เปลี่ยนสี + เด้ง": "color_pop"}
+
+
+def _label(mapping, value):
+    return next((k for k, v in mapping.items() if v == value), next(iter(mapping)))
+
+
+def _style(*vals):
+    """UI values (in STYLE_KEYS order) -> cfg dict."""
+    d = dict(zip(STYLE_KEYS, vals))
+    for k in INT_KEYS:
+        d[k] = int(d[k])
+    d["animation"] = ANIM_LABELS.get(d["animation"], d["animation"])
+    d["text_style"] = STYLE_LABELS.get(d["text_style"], d["text_style"])
+    d["keyword_fx"] = KW_LABELS.get(d["keyword_fx"], d["keyword_fx"])
+    d["active_word"] = bool(d["active_word"])
+    return d
+
+
+def _ui_value(key, value):
+    if key == "animation":
+        return _label(ANIM_LABELS, value)
+    if key == "text_style":
+        return _label(STYLE_LABELS, value)
+    if key == "keyword_fx":
+        return _label(KW_LABELS, value)
+    return value
+
+
+def apply_template(name):
+    t = TEMPLATES.get(name)
+    if not t:
+        return [gr.update() for _ in STYLE_KEYS]
+    return [gr.update(value=_ui_value(k, t[k])) if k in t else gr.update() for k in STYLE_KEYS]
 
 
 def _table(sel, by_id):
@@ -132,9 +169,9 @@ def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
 
 
 # ---------------------------------------------------------------- preview
-def preview(state, video, table, size, syl, pos, color, outline, width, hl):
-    """Live preview: re-rendered whenever a style control changes. Works before analysis too."""
-    cfg = {**CFG, **_style(size, syl, pos, color, outline, width, hl)}
+def preview(state, video, table, *style_vals):
+    """Live preview: a short looping clip, re-rendered whenever a style control changes."""
+    cfg = {**CFG, **_style(*style_vals)}
     sample = {"text": "ตัวอย่างซับ ราคาแค่ 990 บาท คุ้มมาก", "keywords": ["990"], "hook_text": "ตัวอย่างป้ายฮุก"}
     at = 1.0
     src = state["src"] if state else _path(video)
@@ -157,15 +194,14 @@ def preview(state, video, table, size, syl, pos, color, outline, width, hl):
             except OSError:
                 pass
     try:
-        return preview_frame(src, at, sample, cfg, os.path.join(work, f"preview_{time.time_ns()}.png"), work)
+        return preview_clip(src, at, sample, cfg, os.path.join(work, f"preview_{time.time_ns()}.mp4"), work)
     except Exception as e:
         gr.Warning(f"สร้างตัวอย่างไม่สำเร็จ: {str(e)[:200]}")
         return None
 
 
 # ---------------------------------------------------------------- step 2
-def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, size, syl, pos, color, outline, width, hl,
-               progress=gr.Progress()):
+def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, *style_vals, progress=gr.Progress()):
     logs = []
 
     def log(msg):
@@ -178,7 +214,7 @@ def render_all(state, table, cta_all, music, subtitles, use_sfx, zoom, size, syl
         log("กด '1. วิเคราะห์' ก่อน")
         yield out()
         return
-    style = _style(size, syl, pos, color, outline, width, hl)
+    style = _style(*style_vals)
     save_settings(style)
     cfg = {**CFG, **style}
     try:
@@ -306,18 +342,34 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
             analyze_btn = gr.Button("1. วิเคราะห์", variant="primary")
 
             gr.Markdown("### สไตล์ซับ")
+            template = gr.Dropdown(list(TEMPLATES), value=None, label="เทมเพลต (เลือกแล้วปรับต่อได้)")
+            preview_vid = gr.Video(label="ตัวอย่างซับ (อัปเดตอัตโนมัติเมื่อปรับค่า)", height=560, autoplay=True,
+                                   loop=True, interactive=False, buttons=[])
             with gr.Row():
+                font = gr.Dropdown(FONTS, value=CFG["font"], label="ฟอนต์", allow_custom_value=True)
                 size = gr.Slider(40, 150, value=CFG["caption_size"], step=2, label="ขนาดฟอนต์")
-                syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, label="จำนวนพยางค์ต่อบรรทัด")
-            pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
-                            label="ตำแหน่งซับ (% ความสูงจากขอบล่าง: 5 = ล่างสุด, 50 = กลางจอ, 90 = บน)")
+            with gr.Row():
+                animation = gr.Dropdown(list(ANIM_LABELS), value=_label(ANIM_LABELS, CFG["animation"]),
+                                        label="เอฟเฟคตอนขึ้น")
+                text_style = gr.Radio(list(STYLE_LABELS), value=_label(STYLE_LABELS, CFG["text_style"]),
+                                      label="สไตล์ตัวอักษร")
             with gr.Row():
                 color = gr.ColorPicker(value=CFG["font_color"], label="สีตัวอักษร")
-                outline = gr.ColorPicker(value=CFG["outline_color"], label="สีขอบ")
+                outline = gr.ColorPicker(value=CFG["outline_color"], label="สีขอบ / กล่อง / แสง / เงา")
+            with gr.Row():
+                width = gr.Slider(0, 16, value=CFG["outline_width"], step=1, label="ความหนาขอบ")
+                bg_opacity = gr.Slider(0, 100, value=CFG["bg_opacity"], step=5, label="ความทึบกล่อง/เงา (%)")
+            with gr.Row():
+                keyword_fx = gr.Dropdown(list(KW_LABELS), value=_label(KW_LABELS, CFG["keyword_fx"]),
+                                         label="ไฮไลท์คีย์เวิร์ด")
                 hl = gr.ColorPicker(value=CFG["highlight_color"], label="สีคีย์เวิร์ด")
-            width = gr.Slider(0, 16, value=CFG["outline_width"], step=1, label="ความหนาขอบ (0 = ไม่มีขอบ)")
-            preview_img = gr.Image(label="ตัวอย่างซับ (อัปเดตอัตโนมัติเมื่อปรับค่า)", height=560,
-                                   interactive=False, buttons=[])
+            with gr.Row():
+                active_word = gr.Checkbox(value=CFG["active_word"], label="ไฮไลท์คำที่กำลังพูด (ทีละคำ)")
+                active_color = gr.ColorPicker(value=CFG["active_color"], label="สีคำที่กำลังพูด")
+            with gr.Row():
+                syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, label="จำนวนพยางค์ต่อบรรทัด")
+                pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
+                                label="ตำแหน่งซับ (% จากขอบล่าง: 5 ล่างสุด · 50 กลาง · 90 บน)")
 
             gr.Markdown("### 2. เรนเดอร์")
             cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)", placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
@@ -340,17 +392,22 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     upd_go.click(do_update, None, [upd_msg, upd_go]).success(None, None, None, js=RELOAD_JS)
     demo.load(auto_check, None, [upd_msg, upd_go, upd_box])
 
-    style_inputs = [size, syl, pos, color, outline, width, hl]
+    controls = {"font": font, "caption_size": size, "caption_syllables": syl, "caption_pos_pct": pos,
+                "font_color": color, "outline_color": outline, "outline_width": width, "highlight_color": hl,
+                "text_style": text_style, "bg_opacity": bg_opacity, "animation": animation, "keyword_fx": keyword_fx,
+                "active_word": active_word, "active_color": active_color}
+    style_inputs = [controls[k] for k in STYLE_KEYS]
     pv_inputs = [state, video, table, *style_inputs]
+    pv = dict(fn=preview, inputs=pv_inputs, outputs=preview_vid, show_progress="hidden")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state],
-                      show_progress_on=logbox).then(
-        preview, pv_inputs, preview_img, show_progress="hidden")
-    for c in [size, syl, pos, width]:
-        c.release(preview, pv_inputs, preview_img, show_progress="hidden")
-    for c in [color, outline, hl]:
-        c.change(preview, pv_inputs, preview_img, show_progress="hidden")
-    video.change(preview, pv_inputs, preview_img, show_progress="hidden")
-    demo.load(preview, pv_inputs, preview_img, show_progress="hidden")
+                      show_progress_on=logbox).then(**pv)
+    template.input(apply_template, template, style_inputs).then(**pv)
+    for c in [size, syl, pos, width, bg_opacity]:
+        c.release(**pv)
+    for c in [font, color, outline, hl, text_style, animation, keyword_fx, active_word, active_color]:
+        c.input(**pv)
+    video.change(**pv)
+    demo.load(**pv)
     render_btn.click(render_all, [state, table, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
                      [logbox, gallery, files, notes], show_progress_on=logbox)
 

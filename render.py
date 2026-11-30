@@ -115,15 +115,116 @@ def _chunks(text, max_syl):
     return out
 
 
+ANIMATIONS = ["none", "pop", "bounce", "slide", "fade", "zoom", "type"]
+TEXT_STYLES = ["outline", "box", "glow", "shadow"]
+KEYWORD_FX = ["none", "color", "color_big", "color_pop"]
+
+
+def _aa(opacity_pct):
+    return f"{int(round(255 * (1 - max(0, min(100, opacity_pct)) / 100))):02X}"
+
+
+def _with_alpha(ass_color, aa):
+    return "&H" + aa + ass_color[4:]
+
+
+def _anim(kind, x, y):
+    return {
+        "pop": r"\fscx78\fscy78\t(0,90,\fscx106\fscy106)\t(90,160,\fscx100\fscy100)",
+        "bounce": r"\fscx55\fscy55\t(0,120,\fscx118\fscy118)\t(120,210,\fscx94\fscy94)\t(210,290,\fscx100\fscy100)",
+        "slide": rf"\move({x},{y + 70},{x},{y},0,200)\fad(160,0)",
+        "fade": r"\fad(220,120)",
+        "zoom": r"\fscx165\fscy165\t(0,190,\fscx100\fscy100)\fad(120,0)",
+    }.get(kind, "")
+
+
+def _tokens(chunk):
+    """Words of a subtitle line with their char offsets; ๆ / punctuation stay glued to the word before."""
+    out, pos = [], 0
+    for tok in word_tokenize(chunk, engine="newmm", keep_whitespace=True):
+        start = chunk.find(tok, pos)
+        start = pos if start < 0 else start
+        pos = start + len(tok)
+        if tok.isspace():
+            out.append({"t": " ", "space": True, "a": start, "b": pos, "syl": 0})
+        elif out and not out[-1]["space"] and re.fullmatch(r"[ๆฯ.,!?…)\]\"']+", tok):
+            out[-1]["t"] += tok
+            out[-1]["b"] = pos
+        else:
+            out.append({"t": tok, "space": False, "a": start, "b": pos, "syl": _syllables(tok)})
+    return out
+
+
+def _kw_ranges(chunk, keywords):
+    rng = []
+    for k in keywords:
+        k = k.strip()
+        if len(k) < 2:
+            continue
+        i = chunk.find(k)
+        while i >= 0:
+            rng.append((i, i + len(k)))
+            i = chunk.find(k, i + 1)
+    return rng
+
+
+def _line(tokens, kw, cfg, c, active=None, first=True, reveal_cs=None):
+    """Build the override-tagged text of one subtitle line."""
+    size = cfg["caption_size"]
+    fx = cfg.get("keyword_fx", "color_pop")
+    parts = []
+    for i, tk in enumerate(tokens):
+        if tk["space"]:
+            parts.append(" ")
+            continue
+        is_kw = fx != "none" and any(tk["a"] < b and tk["b"] > a for a, b in kw)
+        tags = ""
+        if active == i:
+            tags = rf"\c{c['active']}\fs{int(size * 1.12)}"
+        elif is_kw:
+            tags = rf"\c{c['hl']}"
+            if fx == "color_big":
+                tags += rf"\fs{int(size * 1.15)}"
+            elif fx == "color_pop":
+                tags += (rf"\fs{int(size * 0.8)}\t(60,180,\fs{int(size * 1.22)})\t(180,280,\fs{int(size * 1.15)})"
+                         if first else rf"\fs{int(size * 1.15)}")
+        k = rf"\ko{reveal_cs[i]}" if reveal_cs else ""
+        if tags or k:
+            parts.append("{" + k + tags + "}" + _esc(tk["t"]) + ("{" + rf"\c{c['fc']}\fs{size}" + "}" if tags else ""))
+        else:
+            parts.append(_esc(tk["t"]))
+    return "".join(parts)
+
+
 def build_ass(clip, spans, total, cfg, subtitles=True):
-    W, H, font = cfg["width"], cfg["height"], cfg["font"]
-    hl = hex_to_ass(cfg["highlight_color"], "&H0000E5FF")
-    fc = hex_to_ass(cfg.get("font_color"), "&H00FFFFFF")
+    W, H = cfg["width"], cfg["height"]
+    font = cfg["font"]
+    size = int(cfg["caption_size"])
+    c = {
+        "fc": hex_to_ass(cfg.get("font_color"), "&H00FFFFFF"),
+        "hl": hex_to_ass(cfg.get("highlight_color"), "&H0000E5FF"),
+        "active": hex_to_ass(cfg.get("active_color"), "&H0000E5FF"),
+    }
     oc = hex_to_ass(cfg.get("outline_color"), "&H00000000")
-    ow = cfg.get("outline_width", 7)
+    ow = int(cfg.get("outline_width", 7))
+    style = cfg.get("text_style", "outline")
+    aa = _aa(cfg.get("bg_opacity", 70))
+    anim = cfg.get("animation", "pop")
     cap_mv = int(H * cfg.get("caption_pos_pct", 25) / 100)
     cta_mv = cap_mv + 300 if cap_mv < H * 0.45 else max(200, cap_mv - 300)
     keywords = [k for k in clip.get("keywords", []) if k]
+
+    # style -> BorderStyle, Outline, Shadow, OutlineColour, BackColour, extra per-line tags
+    if style == "box":
+        border = (3, ow + 12, 0, _with_alpha(oc, aa), "&H00000000", "")
+    elif style == "glow":
+        border = (1, max(ow, 4), 0, oc, "&H00000000", r"\blur7")
+    elif style == "shadow":
+        border = (1, 0, 6, oc, _with_alpha(oc, aa), r"\blur2")
+    else:
+        border = (1, ow, 3 if ow else 0, oc, "&H80000000", "")
+    bs, bw, sh, occ, bcc, extra = border
+
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -133,7 +234,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,{font},{cfg['caption_size']},{fc},{fc},{oc},&H80000000,-1,0,0,0,100,100,0,0,1,{ow},{3 if ow else 0},2,70,70,{cap_mv},1
+Style: Cap,{font},{size},{c['fc']},{c['fc']},{occ},{bcc},-1,0,0,0,100,100,0,0,{bs},{bw},{sh},2,70,70,{cap_mv},1
 Style: Hook,{font},74,&H00000000,&H00000000,&H0000E5FF,&H00000000,-1,0,0,0,100,100,0,0,3,20,0,8,90,90,250,1
 Style: Cta,{font},70,&H00FFFFFF,&H00FFFFFF,&H002A2AEE,&H00000000,-1,0,0,0,100,100,0,0,3,20,0,2,90,90,{cta_mv},1
 
@@ -141,20 +242,41 @@ Style: Cta,{font},70,&H00FFFFFF,&H00FFFFFF,&H002A2AEE,&H00000000,-1,0,0,0,100,10
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     ev = []
-    pop = r"{\fscx78\fscy78\t(0,90,\fscx106\fscy106)\t(90,160,\fscx100\fscy100)}"
+    x, y = W // 2, H - cap_mv
+    active_on = bool(cfg.get("active_word")) and anim != "type"
     if subtitles:
         for sp in spans:
             parts = _chunks(sp["text"], int(cfg.get("caption_syllables", 6)))
             if not parts:
                 continue
+            toks = [_tokens(p) for p in parts]
+            syl = [sum(t["syl"] for t in tk) or 1 for tk in toks]
             dur = sp["out_e"] - sp["out_s"]
-            n = sum(sum(_syllables(w) for w in word_tokenize(c, engine="newmm") if w.strip()) or 1 for c in parts)
             t = sp["out_s"]
-            for c in parts:
-                d = dur * (sum(_syllables(w) for w in word_tokenize(c, engine="newmm") if w.strip()) or 1) / n
-                color = r"{\c" + hl + "}" if any(k in c or c in k for k in keywords if len(c) > 1) else ""
-                ev.append(f"Dialogue: 1,{_ass_time(t)},{_ass_time(t + d)},Cap,,0,0,0,,{pop}{color}{_esc(c)}")
+            for chunk, tk, n in zip(parts, toks, syl):
+                d = dur * n / sum(syl)
+                kw = _kw_ranges(chunk, keywords)
+                lead = extra + _anim(anim, x, y)
+                if anim == "type":
+                    reveal = min(d * 0.75, 0.09 * n)
+                    cs = {i: max(1, int(round(reveal * 100 * w["syl"] / n))) for i, w in enumerate(tk) if not w["space"]}
+                    text = "{" + extra + r"\2a&HFF&\shad0" + "}" + _line(tk, kw, cfg, c, reveal_cs=cs)
+                    ev.append(f"Dialogue: 1,{_ass_time(t)},{_ass_time(t + d)},Cap,,0,0,0,,{text}")
+                elif active_on:
+                    words = [i for i, w in enumerate(tk) if not w["space"]]
+                    wt = t
+                    for k, i in enumerate(words):
+                        wd = d * tk[i]["syl"] / n
+                        end = t + d if k == len(words) - 1 else wt + wd
+                        tags = "{" + (lead if k == 0 else extra) + "}"
+                        ev.append(f"Dialogue: 1,{_ass_time(wt)},{_ass_time(end)},Cap,,0,0,0,,"
+                                  f"{tags}{_line(tk, kw, cfg, c, active=i, first=(k == 0))}")
+                        wt += wd
+                else:
+                    ev.append(f"Dialogue: 1,{_ass_time(t)},{_ass_time(t + d)},Cap,,0,0,0,,"
+                              f"{{{lead}}}{_line(tk, kw, cfg, c)}")
                 t += d
+    pop = r"{\fscx78\fscy78\t(0,90,\fscx106\fscy106)\t(90,160,\fscx100\fscy100)}"
     hook = (clip.get("hook_text") or "").strip()
     if hook:
         ev.append(f"Dialogue: 2,{_ass_time(0)},{_ass_time(min(3.0, total))},Hook,,0,0,0,,{{\\fad(150,200)}}{_esc(hook)}")
@@ -301,6 +423,26 @@ def _preview_bg(src, at, cfg, work_dir):
                "-vf", f"drawbox=x=0:y={H // 2}:w={W}:h={H // 2}:color=0x343a46:t=fill", "-frames:v", "1", bg]
         subprocess.run(cmd, check=True, capture_output=True)
     return bg
+
+
+def preview_clip(src, at, sample_clip, cfg, out_mp4, work_dir, seconds=4.0):
+    """Short looping MP4 that shows the current subtitle style and animation."""
+    os.makedirs(work_dir, exist_ok=True)
+    bg = _preview_bg(src, at, cfg, work_dir)
+    spans = [{"pi": 0, "out_s": 0.0, "out_e": seconds, "text": sample_clip["text"], "kw": False, "jump": False}]
+    clip = {"keywords": sample_clip.get("keywords", []), "hook_text": sample_clip.get("hook_text", ""), "cta_text": ""}
+    ass = build_ass(clip, spans, seconds, cfg).replace(r"{\fad(150,200)}", "")
+    with open(os.path.join(work_dir, "preview.ass"), "w", encoding="utf-8") as f:
+        f.write(ass)
+    _copy_fonts(work_dir)
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-framerate", "30", "-t", f"{seconds}",
+           "-i", bg, "-vf", "scale=540:960,subtitles=filename=preview.ass:fontsdir=fonts:original_size=1080x1920",
+           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p", "-an",
+           os.path.abspath(out_mp4)]
+    r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr[-1000:])
+    return out_mp4
 
 
 def preview_frame(src, at, sample_clip, cfg, out_png, work_dir):
