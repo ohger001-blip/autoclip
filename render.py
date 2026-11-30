@@ -1,4 +1,5 @@
 """Turn one selected clip into a finished 9:16 MP4: cuts, zoom, subtitles, SFX, music, loudness."""
+import hashlib
 import os
 import re
 import shutil
@@ -280,20 +281,42 @@ def render_clip(src, clip, by_id, out_path, work_dir, cfg, sfx, music=None,
     return total
 
 
+def _preview_bg(src, at, cfg, work_dir):
+    """Full-size background PNG for the preview: a frame of the video (cached) or a plain placeholder."""
+    W, H = cfg["width"], cfg["height"]
+    if src:
+        st = os.stat(src)
+        key = hashlib.sha1(f"{src}|{st.st_size}|{int(st.st_mtime)}|{at:.2f}|{W}x{H}".encode()).hexdigest()[:12]
+        bg = os.path.join(work_dir, f"bg_{key}.png")
+        if not os.path.exists(bg):
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", os.path.abspath(src),
+                   "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}", "-frames:v", "1", bg]
+            if subprocess.run(cmd, capture_output=True).returncode == 0:
+                return bg
+        else:
+            return bg
+    bg = os.path.join(work_dir, f"bg_placeholder_{W}x{H}.png")
+    if not os.path.exists(bg):
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=0x4a5160:s={W}x{H}",
+               "-vf", f"drawbox=x=0:y={H // 2}:w={W}:h={H // 2}:color=0x343a46:t=fill", "-frames:v", "1", bg]
+        subprocess.run(cmd, check=True, capture_output=True)
+    return bg
+
+
 def preview_frame(src, at, sample_clip, cfg, out_png, work_dir):
-    """Render one still frame with the current subtitle style (for the style preview)."""
+    """Still image of the current subtitle style (size, colors, position, line length) plus the hook label."""
     os.makedirs(work_dir, exist_ok=True)
+    bg = _preview_bg(src, at, cfg, work_dir)
     spans = [{"pi": 0, "out_s": 0.0, "out_e": 30.0, "text": sample_clip["text"], "kw": False, "jump": False}]
-    clip = {"keywords": sample_clip.get("keywords", []), "hook_text": "", "cta_text": ""}
+    clip = {"keywords": sample_clip.get("keywords", []), "hook_text": sample_clip.get("hook_text", ""), "cta_text": ""}
     ass = build_ass(clip, spans, 30.0, cfg).replace(r"\fscx78\fscy78", r"\fscx100\fscy100")
+    ass = ass.replace(r"{\fad(150,200)}", "")
     with open(os.path.join(work_dir, "preview.ass"), "w", encoding="utf-8") as f:
         f.write(ass)
     _copy_fonts(work_dir)
-    W, H = cfg["width"], cfg["height"]
-    vf = (f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setpts=PTS-STARTPTS,"
-          "subtitles=filename=preview.ass:fontsdir=fonts,scale=540:-2")
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", os.path.abspath(src),
-           "-vf", vf, "-frames:v", "1", "-ss", "0.5", os.path.abspath(out_png)]
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-i", bg,
+           "-vf", "subtitles=filename=preview.ass:fontsdir=fonts,scale=540:-2",
+           "-ss", "0.5", "-frames:v", "1", os.path.abspath(out_png)]
     r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise RuntimeError(r.stderr[-1000:])

@@ -133,26 +133,34 @@ def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
 
 # ---------------------------------------------------------------- preview
 def preview(state, video, table, size, syl, pos, color, outline, width, hl):
+    """Live preview: re-rendered whenever a style control changes. Works before analysis too."""
     cfg = {**CFG, **_style(size, syl, pos, color, outline, width, hl)}
-    sample = {"text": "ตัวอย่างซับ ราคาแค่ 990 บาท คุ้มมาก", "keywords": ["990"]}
+    sample = {"text": "ตัวอย่างซับ ราคาแค่ 990 บาท คุ้มมาก", "keywords": ["990"], "hook_text": "ตัวอย่างป้ายฮุก"}
     at = 1.0
     src = state["src"] if state else _path(video)
-    if not src:
-        raise gr.Error("ใส่ไฟล์วิดีโอก่อน")
     if state:
         try:
             clips = _apply_table(state, table)
             ph = clips[0]["phrases"][0]
             by_id = {p["id"]: p for p in state["phrases"]}
-            sample = {"text": ph["text"], "keywords": clips[0].get("keywords", [])}
+            sample = {"text": ph["text"], "keywords": clips[0].get("keywords", []),
+                      "hook_text": clips[0].get("hook_text", "")}
             at = by_id[ph["id"]]["s"] + 0.3
         except Exception:
             pass
     work = os.path.join(APP_DIR, "cache", "_preview")
+    os.makedirs(work, exist_ok=True)
+    for fn in os.listdir(work):  # keep the folder small
+        if fn.startswith("preview_"):
+            try:
+                os.remove(os.path.join(work, fn))
+            except OSError:
+                pass
     try:
-        return preview_frame(src, at, sample, cfg, os.path.join(work, f"preview_{int(time.time())}.png"), work)
+        return preview_frame(src, at, sample, cfg, os.path.join(work, f"preview_{time.time_ns()}.png"), work)
     except Exception as e:
-        raise gr.Error(f"สร้างตัวอย่างไม่สำเร็จ: {str(e)[:300]}")
+        gr.Warning(f"สร้างตัวอย่างไม่สำเร็จ: {str(e)[:200]}")
+        return None
 
 
 # ---------------------------------------------------------------- step 2
@@ -308,8 +316,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                 outline = gr.ColorPicker(value=CFG["outline_color"], label="สีขอบ")
                 hl = gr.ColorPicker(value=CFG["highlight_color"], label="สีคีย์เวิร์ด")
             width = gr.Slider(0, 16, value=CFG["outline_width"], step=1, label="ความหนาขอบ (0 = ไม่มีขอบ)")
-            preview_btn = gr.Button("ดูตัวอย่างซับ")
-            preview_img = gr.Image(label="ตัวอย่าง", height=480, interactive=False)
+            preview_img = gr.Image(label="ตัวอย่างซับ (อัปเดตอัตโนมัติเมื่อปรับค่า)", height=560,
+                                   interactive=False, buttons=[])
 
             gr.Markdown("### 2. เรนเดอร์")
             cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)", placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
@@ -333,8 +341,15 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     demo.load(auto_check, None, [upd_msg, upd_go, upd_box])
 
     style_inputs = [size, syl, pos, color, outline, width, hl]
-    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state])
-    preview_btn.click(preview, [state, video, table, *style_inputs], preview_img)
+    pv_inputs = [state, video, table, *style_inputs]
+    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state]).then(
+        preview, pv_inputs, preview_img, show_progress="hidden")
+    for c in [size, syl, pos, width]:
+        c.release(preview, pv_inputs, preview_img, show_progress="hidden")
+    for c in [color, outline, hl]:
+        c.change(preview, pv_inputs, preview_img, show_progress="hidden")
+    video.change(preview, pv_inputs, preview_img, show_progress="hidden")
+    demo.load(preview, pv_inputs, preview_img, show_progress="hidden")
     render_btn.click(render_all, [state, table, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
                      [logbox, gallery, files, notes])
 
