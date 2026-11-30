@@ -234,15 +234,46 @@ def auto_check():
     return msg, btn, gr.update(open=msg.startswith("**มีเวอร์ชันใหม่"))
 
 
-def do_update():
+def do_update(progress=gr.Progress()):
     logs = []
     try:
-        updater.apply(CFG, logs.append)
-        updater.restart_soon()
-        logs.append("กำลังรีสตาร์ทโปรแกรม… รอประมาณ 10–20 วินาที แล้วกดรีเฟรชหน้านี้ (F5)")
+        updater.apply(CFG, logs.append, lambda f, d="": progress(f, desc=d))
     except Exception as e:
-        logs.append(f"อัปเดตไม่สำเร็จ: {e}")
+        raise gr.Error(f"อัปเดตไม่สำเร็จ: {str(e)[:500]}", duration=None)
+    progress(1.0, desc="รีสตาร์ท…")
+    updater.restart_soon()
+    logs.append("กำลังรีสตาร์ทโปรแกรม… หน้านี้จะรีเฟรชเองเมื่อพร้อม")
     return "\n\n".join(logs), gr.update(visible=False)
+
+
+# Runs in the browser after a successful update: shows a moving bar, waits for the
+# old server to exit, polls until the new one answers, then reloads the page.
+RELOAD_JS = """
+async () => {
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.75);display:flex;' +
+    'flex-direction:column;align-items:center;justify-content:center;color:#fff;font:600 18px sans-serif;gap:16px';
+  box.innerHTML = '<div id="ac-msg">กำลังรีสตาร์ทโปรแกรม…</div>' +
+    '<div style="width:360px;height:10px;background:#444;border-radius:5px;overflow:hidden">' +
+    '<div id="ac-bar" style="height:100%;width:0;background:#f59e0b;transition:width .4s"></div></div>';
+  document.body.appendChild(box);
+  const bar = box.querySelector('#ac-bar'), msg = box.querySelector('#ac-msg');
+  let pct = 0;
+  const tick = setInterval(() => { pct = Math.min(pct + (95 - pct) * 0.08, 95); bar.style.width = pct + '%'; }, 400);
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  await sleep(4000);
+  for (let i = 0; i < 180; i++) {
+    try {
+      const r = await fetch(window.location.pathname + '?t=' + Date.now(), {cache: 'no-store'});
+      if (r.ok) { clearInterval(tick); bar.style.width = '100%'; msg.textContent = 'พร้อมแล้ว กำลังโหลดหน้าใหม่…';
+                  await sleep(600); window.location.reload(); return; }
+    } catch (e) {}
+    await sleep(1000);
+  }
+  clearInterval(tick);
+  msg.textContent = 'โปรแกรมยังไม่กลับมา ลองเปิด run.bat ใหม่ แล้วกด F5';
+}
+"""
 
 
 # ---------------------------------------------------------------- UI
@@ -298,7 +329,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
             notes = gr.Markdown()
 
     upd_check.click(check_update, None, [upd_msg, upd_go])
-    upd_go.click(do_update, None, [upd_msg, upd_go])
+    upd_go.click(do_update, None, [upd_msg, upd_go]).success(None, None, None, js=RELOAD_JS)
     demo.load(auto_check, None, [upd_msg, upd_go, upd_box])
 
     style_inputs = [size, syl, pos, color, outline, width, hl]

@@ -33,7 +33,7 @@ def _vt(v):
     return tuple(int(x) if x.isdigit() else 0 for x in v.strip().lstrip("v").split("."))
 
 
-def _get(url, raw=True):
+def _get(url, raw=True, on_chunk=None):
     headers = {"User-Agent": "AutoClip-updater"}
     token = os.environ.get("GITHUB_TOKEN")
     if token:
@@ -42,7 +42,17 @@ def _get(url, raw=True):
         headers["Accept"] = "application/vnd.github.raw"
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read()
+        if not on_chunk:
+            return r.read()
+        total = int(r.headers.get("Content-Length") or 0)
+        buf = bytearray()
+        while True:
+            chunk = r.read(64 * 1024)
+            if not chunk:
+                break
+            buf += chunk
+            on_chunk(len(buf), total)
+        return bytes(buf)
 
 
 def _api(cfg, path):
@@ -69,10 +79,18 @@ def _read(path):
         return None
 
 
-def apply(cfg, log=print):
+def apply(cfg, log=print, progress=None):
+    progress = progress or (lambda frac, desc="": None)
     ref = cfg.get("update_branch", "main")
     log("กำลังดาวน์โหลดเวอร์ชันใหม่…")
-    data = _get(_api(cfg, f"zipball/{ref}"), raw=False)
+    progress(0.02, "ดาวน์โหลดเวอร์ชันใหม่…")
+
+    def on_chunk(done, total):
+        frac = done / total if total else min(done / 500_000, 0.95)
+        progress(0.05 + 0.35 * frac, f"ดาวน์โหลด {done / 1024:.0f} KB")
+
+    data = _get(_api(cfg, f"zipball/{ref}"), raw=False, on_chunk=on_chunk)
+    progress(0.45, "คัดลอกไฟล์ใหม่…")
     old_req = _read(os.path.join(APP_DIR, "requirements.txt"))
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -102,14 +120,17 @@ def apply(cfg, log=print):
                 shutil.copy2(src, dst)
                 changed += 1
         log(f"อัปเดตไฟล์ {changed} ไฟล์")
+        progress(0.6, "คัดลอกไฟล์เสร็จ")
 
     if _read(os.path.join(APP_DIR, "requirements.txt")) != old_req:
         log("มีแพ็กเกจใหม่ → กำลังติดตั้ง (อาจใช้เวลาสักครู่)…")
+        progress(0.65, "ติดตั้งแพ็กเกจใหม่ (อาจใช้เวลาหลายนาที)…")
         r = subprocess.run([sys.executable, "-m", "pip", "install", "-r", os.path.join(APP_DIR, "requirements.txt")],
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
             raise RuntimeError("ติดตั้งแพ็กเกจไม่สำเร็จ:\n" + r.stderr[-1500:])
         log("ติดตั้งแพ็กเกจเสร็จ")
+    progress(0.95, "เตรียมรีสตาร์ท…")
     log(f"อัปเดตเป็นเวอร์ชัน {local_version()} แล้ว")
 
 
