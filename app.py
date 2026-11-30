@@ -104,11 +104,36 @@ def _table(sel, by_id):
     return data, rows
 
 
+_TIME_RE = re.compile(r"^\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s*[–\-~]\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s*$")
+
+
+def _parse_range(txt):
+    """'1:45.0–1:49.5' or '105-109.5' -> (105.0, 109.5); None if it doesn't parse."""
+    m = _TIME_RE.match(str(txt or ""))
+    if not m:
+        return None
+    a = int(m.group(1) or 0) * 60 + float(m.group(2))
+    b = int(m.group(3) or 0) * 60 + float(m.group(4))
+    return a, b
+
+
 def _apply_table(state, table):
     texts = [str(x) if x is not None else "" for x in table.iloc[:, 3].tolist()]
+    times = [str(x) if x is not None else "" for x in table.iloc[:, 2].tolist()]
     if len(texts) != len(state["rows"]):
         raise ValueError("จำนวนแถวในตารางไม่ตรงกับตอนวิเคราะห์ (อย่าเพิ่มหรือลบแถว) กดวิเคราะห์ใหม่อีกครั้ง")
     clips = json.loads(json.dumps(state["sel"]["clips"]))
+    by_id = {p["id"]: p for p in state["phrases"]}
+    for row, ((ci, kind, pi), text, tm) in enumerate(zip(state["rows"], texts, times), 1):
+        if kind == "sub":
+            ph = clips[ci]["phrases"][pi]
+            orig = by_id[ph["id"]]
+            if tm.strip() != f"{_mmss(orig['s'])}–{_mmss(orig['e'])}":
+                rng = _parse_range(tm)
+                if not rng or rng[1] - rng[0] < 0.2 or rng[1] - rng[0] > 60:
+                    raise ValueError(f"แถว {row}: เวลา '{tm}' ไม่ถูกต้อง ใช้รูปแบบ นาที:วินาที–นาที:วินาที "
+                                     f"เช่น 1:45.0–1:49.5 (ยาว 0.2–60 วินาที)")
+                ph["s"], ph["e"] = rng
     for (ci, kind, pi), text in zip(state["rows"], texts):
         text = text.strip()
         if kind == "hook":
@@ -375,7 +400,8 @@ SYNC_JS = """
     lastKey = key;
   }, 250);
   document.addEventListener("click", (e) => {
-    const td = e.target.closest && e.target.closest('#sub-table [role="gridcell"][data-col="2"]');
+    if (!e.target.closest || e.target.closest("input, textarea")) return;
+    const td = e.target.closest('#sub-table [role="gridcell"][data-col="2"]');
     if (!td) return;
     const r = range(td.innerText), v = vid();
     if (r && v) { v.currentTime = r[0]; v.play(); }
@@ -426,11 +452,12 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                 with gr.Column(scale=2, elem_id="src-col"):
                     src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=620,
                                          buttons=[])
-                    gr.Markdown("แถวที่กำลังพูดจะไฮไลท์สีส้ม · คลิกช่อง **เวลา** เพื่อกระโดดไปท่อนนั้น")
+                    gr.Markdown("แถวที่กำลังพูดจะไฮไลท์สีส้ม · คลิกช่อง **เวลา** ครั้งเดียวเพื่อกระโดดไปท่อนนั้น")
                 with gr.Column(scale=3):
-                    gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA (ห้ามเพิ่ม/ลบแถว)")
+                    gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · ดับเบิลคลิกช่อง "
+                                "**เวลา** เพื่อขยับจุดตัดเข้า–ออก (เช่น `1:45.0–1:49.5`) · ห้ามเพิ่ม/ลบแถว")
                     table = gr.Dataframe(headers=HEADERS, datatype=["str", "str", "str", "str"], interactive=True,
-                                         wrap=True, static_columns=[0, 1, 2], elem_id="sub-table",
+                                         wrap=True, static_columns=[0, 1], elem_id="sub-table",
                                          column_widths=["18%", "14%", "14%", "54%"], show_label=False,
                                          max_height=680)
 

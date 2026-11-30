@@ -21,13 +21,16 @@ def plan_clip(clip, by_id, cfg):
     alt = False
     for pi, ph in enumerate(clip["phrases"]):
         p = by_id[ph["id"]]
-        start, end = max(0.0, p["s"] - 0.05), p["e"] + 0.10
+        if "s" in ph and "e" in ph:  # time range edited by the user: use it exactly
+            start, end = max(0.0, float(ph["s"])), float(ph["e"])
+        else:
+            start, end = max(0.0, p["s"] - 0.05), p["e"] + 0.10
         contiguous = prev_id is not None and ph["id"] == prev_id + 1
         if contiguous and prev_src_end is not None:
             start = max(start, prev_src_end)
         # cut out filler words
         holes = [(w["s"], w["e"]) for w in p["words"]
-                 if w["t"].strip() in fillers and w["e"] - w["s"] >= 0.12]
+                 if w["t"].strip() in fillers and w["e"] - w["s"] >= 0.12 and w["s"] >= start and w["e"] <= end]
         segs, cur = [], start
         for hs, he in holes:
             if hs - cur > 0.15:
