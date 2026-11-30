@@ -7,10 +7,12 @@ import io
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -33,6 +35,36 @@ def _vt(v):
     return tuple(int(x) if x.isdigit() else 0 for x in v.strip().lstrip("v").split("."))
 
 
+def _contexts():
+    """SSL contexts to try, best first: Windows certificate store (truststore), then certifi, then Python default.
+    The Windows store also trusts antivirus/company HTTPS inspection and fetches missing intermediate certs."""
+    out = []
+    try:
+        import truststore
+        out.append(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    except Exception:
+        pass
+    try:
+        import certifi
+        out.append(ssl.create_default_context(cafile=certifi.where()))
+    except Exception:
+        pass
+    out.append(ssl.create_default_context())
+    return out
+
+
+def _open(req):
+    last = None
+    for ctx in _contexts():
+        try:
+            return urllib.request.urlopen(req, timeout=60, context=ctx)
+        except urllib.error.URLError as e:
+            if not isinstance(getattr(e, "reason", None), ssl.SSLError):
+                raise
+            last = e
+    raise last
+
+
 def _get(url, raw=True, on_chunk=None):
     headers = {"User-Agent": "AutoClip-updater"}
     token = os.environ.get("GITHUB_TOKEN")
@@ -41,7 +73,7 @@ def _get(url, raw=True, on_chunk=None):
     if raw:
         headers["Accept"] = "application/vnd.github.raw"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _open(req) as r:
         if not on_chunk:
             return r.read()
         total = int(r.headers.get("Content-Length") or 0)

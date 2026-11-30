@@ -4,3 +4,5 @@ gradio>=6.0
 pythainlp>=5.0
 nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
+truststore>=0.9
+certifi
