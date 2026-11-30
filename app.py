@@ -30,7 +30,7 @@ def _path(f):
 
 
 def _mmss(x):
-    return f"{int(x // 60)}:{int(x % 60):02d}"
+    return f"{int(x // 60)}:{x % 60:04.1f}"
 
 
 INT_KEYS = {"caption_size", "caption_syllables", "caption_pos_pct", "outline_width", "bg_opacity",
@@ -129,8 +129,9 @@ def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
     def log(msg):
         logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
-    def out(table=None, state=None, tab=None):
-        return "\n".join(logs), (table if table is not None else gr.update()), state, (tab or gr.update())
+    def out(table=None, state=None, tab=None, video=None):
+        return ("\n".join(logs), (table if table is not None else gr.update()), state, (tab or gr.update()),
+                (video if video is not None else gr.update()))
 
     src = _path(video)
     if not src:
@@ -172,7 +173,7 @@ def analyze(video, context, n_clips, min_s, max_s, progress=gr.Progress()):
         state = {"src": src, "out_dir": out_dir, "phrases": phrases, "sel": sel, "rows": rows}
         progress(1.0, desc="เสร็จ")
         log("เสร็จ → ไปแท็บ ② ตรวจ/แก้ซับ แล้ว ③ ปรับสไตล์ และ ④ เรนเดอร์")
-        yield out(data, state, gr.Tabs(selected="edit"))
+        yield out(data, state, gr.Tabs(selected="edit"), src)
     except Exception as e:
         log(f"ผิดพลาด: {e}")
         log(traceback.format_exc()[-1500:])
@@ -349,9 +350,47 @@ async () => {
 
 
 # ---------------------------------------------------------------- UI
+# Edit tab: highlight the subtitle rows whose source time range contains the video's current time,
+# and seek the video when a time cell is clicked.
+SYNC_JS = """
+<script>
+(() => {
+  const RE = /(\\d+):(\\d+(?:\\.\\d+)?)\\s*[–-]\\s*(\\d+):(\\d+(?:\\.\\d+)?)/;
+  const range = (txt) => { const m = RE.exec(txt || ""); return m ? [(+m[1]) * 60 + (+m[2]), (+m[3]) * 60 + (+m[4])] : null; };
+  const vid = () => document.querySelector("#src-video video");
+  let lastKey = "";
+  setInterval(() => {
+    const v = vid(), tbl = document.querySelector("#sub-table");
+    if (!v || !tbl) return;
+    const t = v.currentTime;
+    let first = null, key = "";
+    tbl.querySelectorAll('[role="row"].virtual-row, tbody tr').forEach((tr, i) => {
+      const td = tr.querySelector('[role="gridcell"][data-col="2"]') || tr.querySelectorAll("td")[2];
+      const r = range(td && td.innerText);
+      const on = !!r && t >= r[0] - 0.05 && t <= r[1] + 0.15;
+      tr.classList.toggle("ac-playing", on);
+      if (on) { key += i + ","; if (!first) first = tr; }
+    });
+    if (first && key !== lastKey && !v.paused) first.scrollIntoView({block: "nearest", behavior: "smooth"});
+    lastKey = key;
+  }, 250);
+  document.addEventListener("click", (e) => {
+    const td = e.target.closest && e.target.closest('#sub-table [role="gridcell"][data-col="2"]');
+    if (!td) return;
+    const r = range(td.innerText), v = vid();
+    if (r && v) { v.currentTime = r[0]; v.play(); }
+  }, true);
+})();
+</script>
+"""
+
 CSS = """
 #pv-col { position: sticky; top: 8px; align-self: flex-start; }
 #pv-col video { max-height: 78vh; }
+#src-col { position: sticky; top: 8px; align-self: flex-start; }
+#src-col video { max-height: 70vh; }
+#sub-table .ac-playing [role="gridcell"], #sub-table tr.ac-playing td { background: rgba(245, 158, 11, .30) !important; }
+#sub-table [role="gridcell"][data-col="2"] { cursor: pointer; }
 .compact .form { gap: 6px; }
 """
 
@@ -383,10 +422,17 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
         # ---------------- ② edit subtitles
         with gr.Tab("② แก้ซับ", id="edit"):
-            gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA (ห้ามเพิ่ม/ลบแถว)")
-            table = gr.Dataframe(headers=HEADERS, datatype=["str", "str", "str", "str"], interactive=True,
-                                 wrap=True, static_columns=[0, 1, 2], column_widths=["18%", "14%", "12%", "56%"],
-                                 show_label=False, max_height=700)
+            with gr.Row(equal_height=False):
+                with gr.Column(scale=2, elem_id="src-col"):
+                    src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=620,
+                                         buttons=[])
+                    gr.Markdown("แถวที่กำลังพูดจะไฮไลท์สีส้ม · คลิกช่อง **เวลา** เพื่อกระโดดไปท่อนนั้น")
+                with gr.Column(scale=3):
+                    gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA (ห้ามเพิ่ม/ลบแถว)")
+                    table = gr.Dataframe(headers=HEADERS, datatype=["str", "str", "str", "str"], interactive=True,
+                                         wrap=True, static_columns=[0, 1, 2], elem_id="sub-table",
+                                         column_widths=["18%", "14%", "14%", "54%"], show_label=False,
+                                         max_height=680)
 
         # ---------------- ③ style
         with gr.Tab("③ สไตล์ซับ", id="style"):
@@ -493,16 +539,17 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     style_inputs = [controls[k] for k in STYLE_KEYS]
     pv_inputs = [state, video, table, *style_inputs]
     pv = dict(fn=preview, inputs=pv_inputs, outputs=preview_vid, show_progress="hidden")
-    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state, tabs],
+    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s], [logbox, table, state, tabs, src_video],
                       show_progress_on=logbox).then(**pv)
     template.input(apply_template, template, style_inputs).then(**pv)
     for c in style_inputs:
         (c.release if isinstance(c, gr.Slider) else c.input)(**pv)
     video.change(**pv)
+    video.change(lambda v: _path(v), video, src_video, show_progress="hidden")
     demo.load(**pv)
     render_btn.click(render_all, [state, table, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
                      [render_log, gallery, files, notes], show_progress_on=render_log)
 
 if __name__ == "__main__":
     restarted = updater.consume_restart_flag()
-    demo.queue().launch(inbrowser=not restarted, server_port=7860, css=CSS, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache")])
+    demo.queue().launch(inbrowser=not restarted, server_port=7860, css=CSS, head=SYNC_JS, allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache")])
