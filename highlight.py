@@ -1,4 +1,7 @@
 """Ask Claude to pick affiliate-ready short clips from a review transcript."""
+import json
+import re
+
 import anthropic
 
 TOOL = {
@@ -65,15 +68,7 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print):
     )
     log(f"ส่งบทพูด {len(phrases)} ท่อนให้ Claude เลือกไฮไลท์…")
     client = anthropic.Anthropic()
-    resp = client.messages.create(
-        model=model,
-        max_tokens=16000,
-        system=SYSTEM,
-        tools=[TOOL],
-        tool_choice={"type": "tool", "name": "submit_clips"},
-        messages=[{"role": "user", "content": user}],
-    )
-    data = next(b.input for b in resp.content if b.type == "tool_use")
+    data = _ask(client, model, user, log)
 
     by_id = {p["id"]: p for p in phrases}
     clips = []
@@ -90,3 +85,52 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print):
             clips.append(c)
     log(f"Claude เลือกได้ {len(clips)} คลิป: " + ", ".join(f"{c['title']} ({c['duration']}s)" for c in clips))
     return {"product": data.get("product", ""), "clips": clips}
+
+
+def _extract(resp):
+    for b in resp.content:
+        if b.type == "tool_use" and b.name == TOOL["name"]:
+            return b.input
+    text = "".join(getattr(b, "text", "") for b in resp.content if b.type == "text")
+    m = re.search(r"\{.*\}", text, re.S)  # last resort: JSON written as plain text
+    if m:
+        try:
+            d = json.loads(m.group(0))
+            if isinstance(d, dict) and "clips" in d:
+                return d
+        except ValueError:
+            pass
+    return None
+
+
+_NO_FORCED_TOOL = set()  # models that rejected a forced tool_choice this session
+
+
+def _ask(client, model, user, log):
+    """Get the clip plan as a submit_clips tool call.
+
+    Some models reject a forced tool_choice; then fall back to 'auto' with an explicit instruction,
+    and nudge once more if the model answered without calling the tool.
+    """
+    base = dict(model=model, max_tokens=16000, system=SYSTEM, tools=[TOOL])
+    messages = [{"role": "user", "content": user}]
+    try:
+        if model in _NO_FORCED_TOOL:
+            raise LookupError
+        resp = client.messages.create(**base, tool_choice={"type": "tool", "name": TOOL["name"]}, messages=messages)
+    except (anthropic.BadRequestError, LookupError) as e:
+        if isinstance(e, anthropic.BadRequestError) and "tool_choice" not in str(e):
+            raise
+        _NO_FORCED_TOOL.add(model)
+        messages = [{"role": "user", "content": user + "\n\nSubmit your answer by calling the submit_clips tool."}]
+        resp = client.messages.create(**base, tool_choice={"type": "auto"}, messages=messages)
+    data = _extract(resp)
+    if data is None:
+        log("Claude ยังไม่ส่งผลในรูปแบบที่ต้องการ → ขออีกครั้ง…")
+        messages = messages + [{"role": "assistant", "content": resp.content},
+                               {"role": "user", "content": "Please call the submit_clips tool now with your final clips."}]
+        resp = client.messages.create(**base, tool_choice={"type": "auto"}, messages=messages)
+        data = _extract(resp)
+    if data is None:
+        raise RuntimeError("Claude ไม่ได้ส่งรายการคลิปกลับมา ลองกดวิเคราะห์อีกครั้ง")
+    return data
