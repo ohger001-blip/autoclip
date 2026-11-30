@@ -283,7 +283,22 @@ def check_update():
         return f"เช็กอัปเดตไม่ได้: {str(e)[:200]}", gr.update(visible=False)
     if not has:
         return f"ใช้เวอร์ชันล่าสุดอยู่แล้ว (v{loc})", gr.update(visible=False)
-    return (f"**มีเวอร์ชันใหม่ v{rem}** (ตอนนี้ v{loc})\n\n{changelog[:3000]}", gr.update(visible=True))
+    return (f"**มีเวอร์ชันใหม่ v{rem}** (ตอนนี้ v{loc})\n\n{_format_changelog(changelog)}", gr.update(visible=True))
+
+
+def _format_changelog(text, show=2):
+    """Latest `show` versions in full; older ones folded into a collapsible section."""
+    parts = [p.strip() for p in re.split(r"(?m)^## ", text) if p.strip()]
+
+    def fmt(p):
+        head, _, body = p.partition("\n")
+        return f"**{head.strip()}**\n\n{body.strip()}"
+
+    out = "\n\n".join(fmt(p) for p in parts[:show])
+    if len(parts) > show:
+        older = "\n\n".join(fmt(p) for p in parts[show:])
+        out += f"\n\n<details><summary>เวอร์ชันก่อนหน้า ({len(parts) - show})</summary>\n\n{older}\n\n</details>"
+    return out
 
 
 def auto_check():
