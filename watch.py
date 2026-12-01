@@ -396,6 +396,7 @@ def _take(folder, path, size, mtime, entry, cfg):
     local = os.path.join(phone.UPLOAD_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}", name)
     _active[key] = phone.enqueue(
         name, local, _context(path), cfg.get("watch_clips", 4), cfg.get("watch_length", "mid"), True, fetch=path,
+        origin="drive",
         on_start=lambda job, k=key: _started(k),
         on_done=lambda job, proj, err, p=path, r=res: _ended(p, r, proj, err))
     _log(f"รับ {name} เข้าคิว")

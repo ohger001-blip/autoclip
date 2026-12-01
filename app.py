@@ -31,6 +31,7 @@ import json  # noqa: E402
 
 import glossary  # noqa: E402
 import phone  # noqa: E402
+import mobile_ui  # noqa: E402
 import post_ui  # noqa: E402
 import watch  # noqa: E402
 import project  # noqa: E402
@@ -122,6 +123,20 @@ def apply_template(name):
     if not t:
         return [gr.update() for _ in STYLE_KEYS]
     return [gr.update(value=_ui_value(k, t[k])) if k in t else gr.update() for k in STYLE_KEYS]
+
+
+def save_style(*vals):
+    """Keep the look as it is set right now: the next start shows it, and jobs sent from a phone are rendered with it."""
+    try:
+        save_settings({k: v for k, v in _style(*vals).items() if v is not None})  # an emptied box keeps its saved value
+    except Exception as e:
+        print(f"[AutoClip] บันทึกสไตล์ไม่ได้: {str(e)[:200]}")
+
+
+def load_style():
+    """The look as last saved -> the style controls (a reloaded page must not show older values than the file holds)."""
+    cfg = load_settings()
+    return [gr.update() if cfg.get(k) is None else gr.update(value=_ui_value(k, cfg[k])) for k in STYLE_KEYS]
 
 
 def apply_label_template(name, prefix):
@@ -935,7 +950,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     del_ok = gr.Checkbox(visible=False)
                     with gr.Accordion("วิดีโอที่ส่งมาจากมือถือ", open=False):
                         gr.Markdown("ไฟล์ที่ส่งจากหน้ามือถือแบบ **ไม่ติ๊ก** \"ตัดและเรนเดอร์ให้เสร็จเอง\" จะมารออยู่ที่นี่ 36 ชั่วโมง "
-                                    "(งานที่ให้ทำเองจนเสร็จ จะไปอยู่ใน \"เปิดงานเดิม\" ด้านบนเลย) · เปิดหน้ามือถือได้ที่แท็บ ⑤")
+                                    "(งานที่ให้ทำเองจนเสร็จ จะไปอยู่ใน \"เปิดงานเดิม\" ด้านบนเลย) · เปิดหน้ามือถือได้ที่แท็บ ⑥")
                         inbox_dd = gr.Dropdown(phone.inbox(), value=None, label="ไฟล์ที่รออยู่")
                         with gr.Row():
                             inbox_use = gr.Button("ใช้ไฟล์นี้", size="sm", variant="primary")
@@ -1020,6 +1035,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
         with gr.Tab("③ สไตล์ซับ", id="style"):
             with gr.Row(equal_height=False):
                 with gr.Column(scale=3, elem_classes="compact"):
+                  gr.Markdown("ปรับแล้วบันทึกให้เองทันที · งานที่ส่งมาจากมือถือ (แท็บ ⑥) ก็เรนเดอร์ด้วยสไตล์ชุดนี้",
+                              elem_id="style-note")
                   with gr.Tabs():
                    with gr.Tab("ซับ"):
                     with gr.Row():
@@ -1110,8 +1127,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     files = gr.Files(label="ดาวน์โหลด (mp4 + แคปชัน .txt)")
                     notes = gr.Markdown()
 
-        # ---------------- ⑤ post
-        post = post_ui.build(state)
+        # ---------------- ⑤ post, ⑥ phone
+        post = post_ui.build(state, tabs)
+        mobile = mobile_ui.build(tabs)
 
     # ---- update
     upd_check.click(check_update, None, [upd_msg, upd_go])
@@ -1186,19 +1204,22 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     gloss_apply_btn.click(gloss_apply, [state, table, gloss_terms, gloss_pairs], [state, table, gloss_msg])
 
     # ---- ③ style
-    template.input(apply_template, template, style_inputs).then(**pv)
+    keep = dict(fn=save_style, inputs=style_inputs, outputs=None, show_progress="hidden")  # saved as soon as set
+    template.input(apply_template, template, style_inputs).then(**pv).then(**keep)
     for _p, _c, _t in (("hook", hook_c, hook_tmpl), ("cta", cta_c, cta_tmpl)):
         _t.input((lambda p: (lambda name: apply_label_template(name, p)))(_p), _t,
-                 [_c[_k] for _k in LABEL_KEYS]).then(**pv)
+                 [_c[_k] for _k in LABEL_KEYS]).then(**pv).then(**keep)
     for k, c in zip(STYLE_KEYS, style_inputs):
+        _changed = c.release if isinstance(c, gr.Slider) else c.input
         if not k.startswith("sfx_") and k != "caption_timing":
-            (c.release if isinstance(c, gr.Slider) else c.input)(**(pv_media if k.startswith("media_") else pv))
+            _changed(**(pv_media if k.startswith("media_") else pv))
+        _changed(**keep)
     for _key, _lab, _grp in SFX_EVENTS:
         _play = (lambda g: (lambda choice: play_sfx(choice, g)))(_grp)
         sfx_btn[_key].click(_play, sfx_dd[_key], sfx_player, show_progress="hidden")
         sfx_dd[_key].input(_play, sfx_dd[_key], sfx_player, show_progress="hidden")
     sfx_upload.upload(upload_sfx, sfx_upload, [sfx_dd[k] for k, _, _ in SFX_EVENTS] + [sfx_msg, sfx_upload])
-    demo.load(**pv)
+    demo.load(load_style, None, style_inputs, show_progress="hidden").then(**pv)
 
     # ---- ④ render
     render_tab.select(refresh_render, [state, table, *style_inputs], [state, render_pick, gallery, files, notes],
@@ -1207,8 +1228,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                      [render_log, state, render_pick, gallery, files, notes], show_progress_on=render_log)
     folder_btn.click(open_folder, state, None)
 
-    # ---- ⑤ post
+    # ---- ⑤ post, ⑥ phone
     demo.load(post.on_load, None, post.load_outs, show_progress="hidden")
+    demo.load(mobile.on_load, None, mobile.load_outs, show_progress="hidden")
 
 
 def _clean_uploads(max_age_h=36):

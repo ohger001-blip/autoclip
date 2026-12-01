@@ -241,18 +241,20 @@ def add_job(upload_id, context="", clips=4, length="mid", auto=True):
     return job
 
 
-def enqueue(name, path, context="", clips=4, length="mid", auto=True, fetch=None, on_start=None, on_done=None):
+def enqueue(name, path, context="", clips=4, length="mid", auto=True, fetch=None, on_start=None, on_done=None,
+            origin="phone"):
     """Add a video to the work queue (one is cut at a time). Returns the job.
 
     fetch:    a file to copy to `path` first (a video waiting in a synced folder);
     on_start: called as on_start(job) when its turn comes;
-    on_done:  called as on_done(job, project or None, error or None) when the job has ended.
+    on_done:  called as on_done(job, project or None, error or None) when the job has ended;
+    origin:   where it came from - "phone" (the phone page) or "drive" (the watched folder).
     """
     lo, hi = LENGTHS.get(length, LENGTHS["mid"])
     job = {"id": secrets.token_hex(4), "name": name, "path": path, "context": str(context or "")[:600],
            "n": min(max(int(clips or 4), 1), 8), "min": lo, "max": hi, "auto": bool(auto), "at": time.time(),
            "state": "queued" if auto else "saved", "status": "", "progress": 0.0, "project": None, "clips": 0,
-           "fetch": fetch, "on_start": on_start, "on_done": on_done}
+           "fetch": fetch, "on_start": on_start, "on_done": on_done, "origin": origin}
     _jobs.append(job)
     del _jobs[:-20]
     if auto:
@@ -350,12 +352,16 @@ def _run(job):
             log("ส่งผลกลับไม่สำเร็จ: " + traceback.format_exc()[-800:])
 
 
+def recent_jobs(hours=24):
+    """The videos sent in during the last day, newest first (the job dicts themselves: read, do not change)."""
+    now = time.time()
+    return [j for j in reversed(_jobs) if now - j["at"] <= hours * 3600]
+
+
 def jobs_view():
     """What the phone page shows about the videos sent in the last day."""
     out = []
-    for j in reversed(_jobs):
-        if time.time() - j["at"] > 86400:
-            continue
+    for j in recent_jobs():
         text = {"queued": "รอคิว (คอมกำลังทำงานก่อนหน้า)",
                 "saved": "ถึงคอมแล้ว · เปิดแท็บ ① บนคอม แล้วเลือกไฟล์นี้ที่ \"วิดีโอที่ส่งมาจากมือถือ\"",
                 "working": f"{j['status'] or 'กำลังทำ…'} · {j['progress'] * 100:.0f}%",
