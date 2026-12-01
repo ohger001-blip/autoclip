@@ -28,14 +28,19 @@ DEFAULTS = {
     "keyword_fx": "color_pop",   # none | color | color_big | color_pop
     "active_word": False,        # highlight the word being spoken
     "active_color": "#3DFF6E",
-    # Hook label (top, first seconds) and CTA label (end)
-    "hook_enabled": True, "hook_style": "box", "hook_size": 74, "hook_text_color": "#000000",
-    "hook_box_color": "#FFE500", "hook_opacity": 100, "hook_pos_pct": 13, "hook_duration": 3.0, "hook_anim": "fade",
+    # Hook label (top, first seconds) and CTA label (end). Same options as the subtitles.
+    # *_font "" = same font as the subtitles; *_style: outline | box | glow | shadow
+    "hook_enabled": True, "hook_font": "", "hook_size": 74, "hook_anim": "fade", "hook_style": "box",
+    "hook_text_color": "#000000", "hook_box_color": "#FFE500", "hook_highlight_color": "#E5262B",
+    "hook_outline_width": 6, "hook_opacity": 100, "hook_keyword_fx": "none",
+    "hook_pos_pct": 13, "hook_duration": 3.0,
+    "cta_enabled": True, "cta_font": "", "cta_size": 70, "cta_anim": "pop", "cta_style": "box",
+    "cta_text_color": "#FFFFFF", "cta_box_color": "#EE2A2A", "cta_highlight_color": "#FFE500",
+    "cta_outline_width": 6, "cta_opacity": 100, "cta_keyword_fx": "none",
+    "cta_pos_pct": 40, "cta_duration": 3.0,
     # Sound effects per event: a built-in name (see sfx.LABELS), a file name in sfx/, "random" or "none"
     "sfx_level": 100, "sfx_open": "whoosh_fast", "sfx_cut": "whoosh_soft", "sfx_keyword": "pop",
     "sfx_price": "cash", "sfx_cta": "ding", "sfx_typing": "typing",
-    "cta_enabled": True, "cta_style": "box", "cta_size": 70, "cta_text_color": "#FFFFFF",
-    "cta_box_color": "#EE2A2A", "cta_opacity": 100, "cta_pos_pct": 40, "cta_duration": 3.0, "cta_anim": "pop",
     # Zoom (1.0 = none). Alternating zoom hides jump cuts; punch zoom marks keyword lines.
     "zoom_alt": 1.08,
     "zoom_punch": 1.16,
@@ -73,14 +78,15 @@ def load_settings():
     return cfg
 
 
-STYLE_KEYS = ["font", "caption_size", "caption_syllables", "caption_pos_pct", "font_color", "outline_color",
-              "outline_width", "highlight_color", "text_style", "bg_opacity", "animation", "keyword_fx",
-              "active_word", "active_color",
-              "hook_enabled", "hook_style", "hook_size", "hook_text_color", "hook_box_color", "hook_opacity",
-              "hook_pos_pct", "hook_duration", "hook_anim",
-              "cta_enabled", "cta_style", "cta_size", "cta_text_color", "cta_box_color", "cta_opacity",
-              "cta_pos_pct", "cta_duration", "cta_anim",
-              "sfx_level", "sfx_open", "sfx_cut", "sfx_keyword", "sfx_price", "sfx_cta", "sfx_typing"]
+# Settings of one label, without the hook_/cta_ prefix (also the order of the label template updates)
+LABEL_KEYS = ["enabled", "font", "size", "anim", "style", "text_color", "box_color", "highlight_color",
+              "outline_width", "opacity", "keyword_fx", "pos_pct", "duration"]
+
+STYLE_KEYS = (["font", "caption_size", "caption_syllables", "caption_pos_pct", "font_color", "outline_color",
+               "outline_width", "highlight_color", "text_style", "bg_opacity", "animation", "keyword_fx",
+               "active_word", "active_color"]
+              + [f"{p}_{k}" for p in ("hook", "cta") for k in LABEL_KEYS]
+              + ["sfx_level", "sfx_open", "sfx_cut", "sfx_keyword", "sfx_price", "sfx_cta", "sfx_typing"])
 
 FONTS = ["Kanit", "Prompt", "Mitr", "Chakra Petch", "Bai Jamjuree", "Leelawadee UI"]
 
@@ -108,6 +114,27 @@ TEMPLATES = {
     "เงานุ่ม": dict(font="Bai Jamjuree", caption_size=84, font_color="#FFFFFF", outline_color="#000000", outline_width=0,
                     text_style="shadow", bg_opacity=60, animation="fade", keyword_fx="color_big",
                     highlight_color="#7CFFCB", active_word=False, active_color="#7CFFCB"),
+}
+
+# Looks for the hook / CTA labels (keys as in LABEL_KEYS). On/off, position and duration are left as they are.
+LABEL_TEMPLATES = {
+    "กล่องเหลือง": dict(style="box", font="Kanit", size=74, text_color="#000000", box_color="#FFE500", opacity=100,
+                         outline_width=6, anim="fade", keyword_fx="color", highlight_color="#E5262B"),
+    "กล่องแดง": dict(style="box", font="Kanit", size=70, text_color="#FFFFFF", box_color="#EE2A2A", opacity=100,
+                      outline_width=6, anim="pop", keyword_fx="color", highlight_color="#FFE500"),
+    "กล่องดำโปร่ง": dict(style="box", font="Prompt", size=66, text_color="#FFFFFF", box_color="#000000", opacity=60,
+                         outline_width=6, anim="slide", keyword_fx="color", highlight_color="#FFD43B"),
+    "กล่องขาว": dict(style="box", font="Prompt", size=66, text_color="#111111", box_color="#FFFFFF", opacity=100,
+                      outline_width=6, anim="fade", keyword_fx="color", highlight_color="#E5262B"),
+    "ตัวหนาขอบดำ": dict(style="outline", font="Kanit", size=92, text_color="#FFFFFF", box_color="#000000",
+                         opacity=100, outline_width=9, anim="bounce", keyword_fx="color_big",
+                         highlight_color="#FFE500"),
+    "นีออน": dict(style="glow", font="Chakra Petch", size=86, text_color="#FFFFFF", box_color="#FF3DF2", opacity=100,
+                  outline_width=6, anim="zoom", keyword_fx="color", highlight_color="#00E5FF"),
+    "เงานุ่ม": dict(style="shadow", font="Bai Jamjuree", size=84, text_color="#FFFFFF", box_color="#000000",
+                    opacity=60, outline_width=0, anim="fade", keyword_fx="color_big", highlight_color="#7CFFCB"),
+    "พิมพ์ดีด": dict(style="outline", font="Mitr", size=80, text_color="#FFFFFF", box_color="#000000", opacity=100,
+                     outline_width=7, anim="type", keyword_fx="color", highlight_color="#FFE500"),
 }
 
 

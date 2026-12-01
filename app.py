@@ -10,7 +10,8 @@ import traceback
 
 import gradio as gr
 
-from config import APP_DIR, FONTS, STYLE_KEYS, TEMPLATES, load_settings, save_settings
+from config import (APP_DIR, FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, load_settings,
+                    save_settings)
 from highlight import select_clips
 from render import preview_clip, render_clip
 import shutil
@@ -41,8 +42,9 @@ SFX_EVENTS = [("sfx_open", "ตอนเปิดคลิป", "open"), ("sfx_c
               ("sfx_keyword", "ท่อนที่มีคีย์เวิร์ด", "accent"), ("sfx_price", "ท่อนพูดถึงราคา / โปร / ตัวเลข", "money"),
               ("sfx_cta", "ตอนป้าย CTA ขึ้น", "end"), ("sfx_typing", "เสียงพิมพ์ (เฉพาะเอฟเฟคพิมพ์ดีด)", "accent")]
 INT_KEYS = {"sfx_level", "caption_size", "caption_syllables", "caption_pos_pct", "outline_width", "bg_opacity",
-            "hook_size", "hook_opacity", "hook_pos_pct", "cta_size", "cta_opacity", "cta_pos_pct"}
-LABEL_STYLES = {"กล่อง": "box", "ขอบ": "outline"}
+            "hook_size", "hook_opacity", "hook_pos_pct", "hook_outline_width",
+            "cta_size", "cta_opacity", "cta_pos_pct", "cta_outline_width"}
+FONT_SAME = "ตามฟอนต์ซับ"  # label font choice meaning "use the subtitle font" (stored as "")
 
 ANIM_LABELS = {"ไม่มี": "none", "เด้ง (Pop)": "pop", "เด้งดึ๋ง (Bounce)": "bounce", "ลอยขึ้น (Slide up)": "slide",
                "ค่อย ๆ ปรากฏ (Fade)": "fade", "ซูมเข้า (Zoom)": "zoom", "พิมพ์ดีด (Typewriter)": "type"}
@@ -66,23 +68,25 @@ def _style(*vals):
     d["active_word"] = bool(d["active_word"])
     for p in ("hook", "cta"):
         d[p + "_anim"] = ANIM_LABELS.get(d[p + "_anim"], d[p + "_anim"])
-        d[p + "_style"] = LABEL_STYLES.get(d[p + "_style"], d[p + "_style"])
+        d[p + "_style"] = STYLE_LABELS.get(d[p + "_style"], d[p + "_style"])
+        d[p + "_keyword_fx"] = KW_LABELS.get(d[p + "_keyword_fx"], d[p + "_keyword_fx"])
+        d[p + "_font"] = "" if d[p + "_font"] in (FONT_SAME, None) else str(d[p + "_font"]).strip()
         d[p + "_enabled"] = bool(d[p + "_enabled"])
         d[p + "_duration"] = float(d[p + "_duration"])
     return d
 
 
 def _ui_value(key, value):
-    if key in ("hook_anim", "cta_anim"):
+    """Stored setting -> what its control shows (Thai choice labels)."""
+    base = key.split("_", 1)[1] if key.startswith(("hook_", "cta_")) else None  # label setting without prefix
+    if key == "animation" or base == "anim":
         return _label(ANIM_LABELS, value)
-    if key in ("hook_style", "cta_style"):
-        return _label(LABEL_STYLES, value)
-    if key == "animation":
-        return _label(ANIM_LABELS, value)
-    if key == "text_style":
+    if key == "text_style" or base == "style":
         return _label(STYLE_LABELS, value)
-    if key == "keyword_fx":
+    if key == "keyword_fx" or base == "keyword_fx":
         return _label(KW_LABELS, value)
+    if base == "font":
+        return value or FONT_SAME
     return value
 
 
@@ -91,6 +95,44 @@ def apply_template(name):
     if not t:
         return [gr.update() for _ in STYLE_KEYS]
     return [gr.update(value=_ui_value(k, t[k])) if k in t else gr.update() for k in STYLE_KEYS]
+
+
+def apply_label_template(name, prefix):
+    """Fill one label's controls (in LABEL_KEYS order) from a label template."""
+    t = LABEL_TEMPLATES.get(name)
+    if not t:
+        return [gr.update() for _ in LABEL_KEYS]
+    return [gr.update(value=_ui_value(f"{prefix}_{k}", t[k])) if k in t else gr.update() for k in LABEL_KEYS]
+
+
+def _label_tab(p, name, pos_label, dur_label):
+    """Controls of one label (hook / CTA) - the same set as the subtitle tab. Returns ({key: control}, template)."""
+    def v(k):
+        return _ui_value(f"{p}_{k}", CFG[f"{p}_{k}"])
+
+    c = {}
+    with gr.Row(equal_height=True):
+        c["enabled"] = gr.Checkbox(value=v("enabled"), label=f"แสดงป้าย{name}", scale=1, min_width=150)
+        tmpl = gr.Dropdown(list(LABEL_TEMPLATES), value=None, label="เทมเพลตป้าย (เลือกแล้วปรับต่อได้)", scale=3)
+    with gr.Row():
+        c["font"] = gr.Dropdown([FONT_SAME] + FONTS, value=v("font"), label="ฟอนต์", allow_custom_value=True)
+        c["anim"] = gr.Dropdown(list(ANIM_LABELS), value=v("anim"), label="เอฟเฟคตอนขึ้น")
+    c["style"] = gr.Radio(list(STYLE_LABELS), value=v("style"), label="สไตล์ตัวอักษร")
+    with gr.Row():
+        c["text_color"] = gr.ColorPicker(value=v("text_color"), label="ตัวอักษร")
+        c["box_color"] = gr.ColorPicker(value=v("box_color"), label="ขอบ/กล่อง/แสง/เงา")
+        c["highlight_color"] = gr.ColorPicker(value=v("highlight_color"), label="คีย์เวิร์ด")
+    with gr.Row():
+        c["size"] = gr.Slider(30, 160, value=v("size"), step=2, label="ขนาดฟอนต์")
+        c["outline_width"] = gr.Slider(0, 16, value=v("outline_width"), step=1, label="ความหนาขอบ / ขอบกล่อง")
+    with gr.Row():
+        c["opacity"] = gr.Slider(0, 100, value=v("opacity"), step=5, label="ความทึบกล่อง/เงา (%)")
+        c["keyword_fx"] = gr.Dropdown(list(KW_LABELS), value=v("keyword_fx"), label="ไฮไลท์คีย์เวิร์ด")
+    with gr.Row():
+        c["pos_pct"] = gr.Slider(2, 95, value=v("pos_pct"), step=1, label=pos_label)
+        c["duration"] = gr.Slider(1, 8, value=v("duration"), step=0.5, label=dur_label)
+    gr.Markdown("ข้อความของป้ายแก้ได้ในแท็บ ② · ใส่ `|` เพื่อขึ้นบรรทัดใหม่ · คำที่อยู่ในแถวคีย์เวิร์ดจะถูกไฮไลท์")
+    return c, tmpl
 
 
 def _table(sel, by_id):
@@ -233,8 +275,8 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
 def preview(state, video, table, *style_vals):
     """Live preview: a short looping clip, re-rendered whenever a style control changes."""
     cfg = {**CFG, **_style(*style_vals)}
-    sample = {"text": "ตัวอย่างซับ ราคาแค่ 990 บาท คุ้มมาก", "keywords": ["990"], "hook_text": "ตัวอย่างป้ายฮุก",
-              "cta_text": "กดตะกร้าเลย"}
+    sample = {"text": "ตัวอย่างซับ ราคาแค่ 990 บาท คุ้มมาก", "keywords": ["990", "ตะกร้า"],
+              "hook_text": "ตัวอย่างป้ายฮุก | ลดเหลือ 990 บาท", "cta_text": "กดตะกร้าเลย"}
     at = 1.0
     src = state["src"] if state else _path(video)
     if state:
@@ -502,7 +544,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · ดับเบิลคลิกช่อง "
                                 "**เวลา** เพื่อขยับจุดตัดเข้า–ออก (เช่น `1:45.0–1:49.5`) · ห้ามเพิ่ม/ลบแถว\n\n"
                                 "**แบ่งวรรคซับ:** เครื่องหมาย `|` คือจุดขึ้นบรรทัดใหม่บนจอ ย้าย เพิ่ม หรือลบ `|` "
-                                "ได้เองตามจังหวะพูด เช่น `ปวดหลังบ่อย | ทรงตัวไม่ดี`")
+                                "ได้เองตามจังหวะพูด เช่น `ปวดหลังบ่อย | ทรงตัวไม่ดี` (ใช้กับแถวฮุกและ CTA ได้ด้วย)")
                     with gr.Row(equal_height=True):
                         syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, scale=3,
                                         label="พยางค์ต่อบรรทัด (ประมาณ — ใช้ตอนแบ่งวรรคอัตโนมัติ)")
@@ -543,38 +585,10 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                                     label="ตำแหน่ง (% จากล่าง: 5 ล่าง · 50 กลาง · 90 บน)")
 
                    with gr.Tab("ป้ายฮุก"):
-                    hook_enabled = gr.Checkbox(value=CFG["hook_enabled"], label="แสดงป้ายฮุก")
-                    with gr.Row():
-                        hook_style = gr.Radio(list(LABEL_STYLES), value=_label(LABEL_STYLES, CFG["hook_style"]),
-                                             label="แบบป้าย")
-                        hook_anim = gr.Dropdown(list(ANIM_LABELS), value=_label(ANIM_LABELS, CFG["hook_anim"]),
-                                               label="เอฟเฟคตอนขึ้น")
-                    with gr.Row():
-                        hook_text_color = gr.ColorPicker(value=CFG["hook_text_color"], label="สีตัวอักษร")
-                        hook_box_color = gr.ColorPicker(value=CFG["hook_box_color"], label="สีกล่อง / ขอบ")
-                    with gr.Row():
-                        hook_size = gr.Slider(30, 140, value=CFG["hook_size"], step=2, label="ขนาดตัวอักษร")
-                        hook_opacity = gr.Slider(0, 100, value=CFG["hook_opacity"], step=5, label="ความทึบกล่อง (%)")
-                    with gr.Row():
-                        hook_pos_pct = gr.Slider(2, 95, value=CFG["hook_pos_pct"], step=1, label="ตำแหน่ง (% จากขอบบน)")
-                        hook_duration = gr.Slider(1, 8, value=CFG["hook_duration"], step=0.5, label="แสดงกี่วินาทีตอนต้นคลิป")
+                    hook_c, hook_tmpl = _label_tab("hook", "ฮุก", "ตำแหน่ง (% จากขอบบน)", "แสดงกี่วินาทีตอนต้นคลิป")
 
                    with gr.Tab("ป้าย CTA"):
-                    cta_enabled = gr.Checkbox(value=CFG["cta_enabled"], label="แสดงป้าย CTA")
-                    with gr.Row():
-                        cta_style = gr.Radio(list(LABEL_STYLES), value=_label(LABEL_STYLES, CFG["cta_style"]),
-                                             label="แบบป้าย")
-                        cta_anim = gr.Dropdown(list(ANIM_LABELS), value=_label(ANIM_LABELS, CFG["cta_anim"]),
-                                               label="เอฟเฟคตอนขึ้น")
-                    with gr.Row():
-                        cta_text_color = gr.ColorPicker(value=CFG["cta_text_color"], label="สีตัวอักษร")
-                        cta_box_color = gr.ColorPicker(value=CFG["cta_box_color"], label="สีกล่อง / ขอบ")
-                    with gr.Row():
-                        cta_size = gr.Slider(30, 140, value=CFG["cta_size"], step=2, label="ขนาดตัวอักษร")
-                        cta_opacity = gr.Slider(0, 100, value=CFG["cta_opacity"], step=5, label="ความทึบกล่อง (%)")
-                    with gr.Row():
-                        cta_pos_pct = gr.Slider(2, 95, value=CFG["cta_pos_pct"], step=1, label="ตำแหน่ง (% จากขอบล่าง)")
-                        cta_duration = gr.Slider(1, 8, value=CFG["cta_duration"], step=0.5, label="แสดงกี่วินาทีท้ายคลิป")
+                    cta_c, cta_tmpl = _label_tab("cta", " CTA", "ตำแหน่ง (% จากขอบล่าง)", "แสดงกี่วินาทีท้ายคลิป")
 
                    with gr.Tab("เสียงเอฟเฟค"):
                     sfx_level = gr.Slider(0, 150, value=CFG["sfx_level"], step=5, label="ความดังเสียงเอฟเฟครวม (%)")
@@ -623,13 +637,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                 "font_color": color, "outline_color": outline, "outline_width": width, "highlight_color": hl,
                 "text_style": text_style, "bg_opacity": bg_opacity, "animation": animation, "keyword_fx": keyword_fx,
                 "active_word": active_word, "active_color": active_color}
-    for _p, _w in [("hook", [hook_enabled, hook_style, hook_size, hook_text_color, hook_box_color, hook_opacity,
-                             hook_pos_pct, hook_duration, hook_anim]),
-                   ("cta", [cta_enabled, cta_style, cta_size, cta_text_color, cta_box_color, cta_opacity,
-                            cta_pos_pct, cta_duration, cta_anim])]:
-        for _k, _c in zip(["enabled", "style", "size", "text_color", "box_color", "opacity", "pos_pct", "duration",
-                           "anim"], _w):
-            controls[f"{_p}_{_k}"] = _c
+    for _p, _c in (("hook", hook_c), ("cta", cta_c)):
+        controls.update({f"{_p}_{_k}": _w for _k, _w in _c.items()})
     controls["sfx_level"] = sfx_level
     controls.update(sfx_dd)
     style_inputs = [controls[k] for k in STYLE_KEYS]
@@ -639,6 +648,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], [logbox, table, state, tabs, src_video],
                       show_progress_on=logbox).then(**pv)
     template.input(apply_template, template, style_inputs).then(**pv)
+    for _p, _c, _t in (("hook", hook_c, hook_tmpl), ("cta", cta_c, cta_tmpl)):
+        _t.input((lambda p: (lambda name: apply_label_template(name, p)))(_p), _t,
+                 [_c[_k] for _k in LABEL_KEYS]).then(**pv)
     for k, c in zip(STYLE_KEYS, style_inputs):
         if not k.startswith("sfx_"):
             (c.release if isinstance(c, gr.Slider) else c.input)(**pv)

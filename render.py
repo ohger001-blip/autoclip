@@ -5,10 +5,12 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 
 from pythainlp.tokenize import syllable_tokenize, word_tokenize
 
 _ENCODER = None
+_BOX4 = None
 
 
 # ---------------------------------------------------------------- planning
@@ -274,6 +276,110 @@ def _line(tokens, kw, cfg, c, active=None, first=True, reveal_cs=None):
     return "".join(parts)
 
 
+_PROBE_ASS = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: P,Kanit,40,&H00000000,&H00000000,&H00000000,&H00FFFFFF,-1,0,0,0,100,100,0,0,4,0,40,5,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,P,,0,0,0,,AutoClip
+"""
+
+
+def _box4():
+    """True if this ffmpeg's libass draws BorderStyle=4: one background box behind the whole subtitle event.
+
+    The classic BorderStyle=3 draws a box per text run and per line; in a see-through box the overlaps show as
+    dark bands wherever a keyword changes colour or size. Probed once by rendering a tiny frame.
+    """
+    global _BOX4
+    if _BOX4 is None:
+        _BOX4 = False
+        try:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                with open(os.path.join(tmp, "probe.ass"), "w", encoding="utf-8") as f:
+                    f.write(_PROBE_ASS)
+                _copy_fonts(tmp)
+                cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:d=1",
+                       "-vf", "subtitles=filename=probe.ass:fontsdir=fonts", "-frames:v", "1",
+                       "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+                r = subprocess.run(cmd, cwd=tmp, capture_output=True, timeout=60)
+                px = r.stdout
+                # supported: a white box covers ~half of the frame; unsupported: only a thin text shadow
+                _BOX4 = r.returncode == 0 and len(px) >= 320 * 180 and sum(1 for b in px if b > 128) > 0.2 * len(px)
+        except Exception:
+            _BOX4 = False
+    return _BOX4
+
+
+def _border(style, oc, ow, aa, pad=12):
+    """Text style -> (BorderStyle, Outline, Shadow, OutlineColour, BackColour, extra override tags)."""
+    if style == "box":
+        if _box4():  # one clean box per event: Shadow is the padding, BackColour the box colour
+            return 4, 0, ow + pad, "&H00000000", _with_alpha(oc, aa), ""
+        return 3, ow + pad, 0, _with_alpha(oc, aa), "&H00000000", ""
+    if style == "glow":
+        return 1, max(ow, 4), 0, oc, "&H00000000", r"\blur7"
+    if style == "shadow":
+        return 1, 0, 6, oc, _with_alpha(oc, aa), r"\blur2"
+    return 1, ow, 3 if ow else 0, oc, "&H80000000", ""
+
+
+# Labels: prefix -> (ASS style name, alignment, fallback text colour, fallback box colour)
+_LABELS = {"hook": ("Hook", 8, "#000000", "#FFE500"), "cta": ("Cta", 2, "#FFFFFF", "#EE2A2A")}
+
+
+def _label_spec(cfg, prefix, caption_font, margin_v):
+    """ASS style line + event settings of the hook / CTA label. Labels take the same options as subtitles."""
+    name, align, d_text, d_box = _LABELS[prefix]
+
+    def g(key, default):
+        v = cfg.get(f"{prefix}_{key}")
+        return default if v is None or v == "" else v
+
+    size = int(g("size", 72))
+    colors = {"fc": hex_to_ass(g("text_color", d_text)), "hl": hex_to_ass(g("highlight_color", "#FFE500"))}
+    colors["active"] = colors["hl"]
+    bs, bw, sh, occ, bcc, extra = _border(g("style", "box"), hex_to_ass(g("box_color", d_box)),
+                                          int(g("outline_width", 6)), _aa(g("opacity", 100)),
+                                          pad=max(2, size // 4 - 6))  # box padding grows with the font size
+    style = (f"Style: {name},{g('font', caption_font)},{size},{colors['fc']},{colors['fc']},{occ},{bcc},"
+             f"-1,0,0,0,100,100,0,0,{bs},{bw},{sh},{align},90,90,{margin_v},1")
+    return style, {"name": name, "size": size, "colors": colors, "extra": extra, "bs": bs,
+                   "fx": g("keyword_fx", "none"), "anim": g("anim", "fade")}
+
+
+def _label_event(text, keywords, spec, start, end, x, y, fade_out=False):
+    """Dialogue line of a label. '|' in the text is a line break; keywords are highlighted like in subtitles."""
+    lines = [ln.strip() for ln in text.split("|") if ln.strip()]
+    if not lines:
+        return None
+    toks = [_tokens(ln) for ln in lines]
+    lcfg = {"caption_size": spec["size"], "keyword_fx": spec["fx"]}
+    anim = spec["anim"]
+    if anim == "type":  # typewriter: reveal word by word, then stay
+        n = sum(t["syl"] for tk in toks for t in tk) or 1
+        reveal = min((end - start) * 0.5, 0.07 * n)
+        tags = spec["extra"] + r"\2a&HFF&" + ("" if spec["bs"] == 4 else r"\shad0")
+        body = [_line(tk, _kw_ranges(ln, keywords), lcfg, spec["colors"],
+                      reveal_cs={i: max(1, int(round(reveal * 100 * w["syl"] / n)))
+                                 for i, w in enumerate(tk) if not w["space"]})
+                for ln, tk in zip(lines, toks)]
+    else:
+        tags = spec["extra"] + _anim(anim, x, y)
+        body = [_line(tk, _kw_ranges(ln, keywords), lcfg, spec["colors"]) for ln, tk in zip(lines, toks)]
+    if fade_out and anim != "none" and r"\fad" not in tags:
+        tags += r"\fad(0,200)"
+    lead = "{" + tags + "}" if tags else ""
+    return f"Dialogue: 2,{_ass_time(start)},{_ass_time(end)},{spec['name']},,0,0,0,,{lead}" + r"\N".join(body)
+
+
 def build_ass(clip, spans, total, cfg, subtitles=True):
     W, H = cfg["width"], cfg["height"]
     font = cfg["font"]
@@ -292,28 +398,10 @@ def build_ass(clip, spans, total, cfg, subtitles=True):
     # hook (top label) and CTA (end label)
     hook_mv = int(H * cfg.get("hook_pos_pct", 13) / 100)
     cta_mv = int(H * cfg.get("cta_pos_pct", 40) / 100)
-
-    def label_style(name, prefix, align, mv):
-        tc = hex_to_ass(cfg.get(prefix + "_text_color"), "&H00000000")
-        bc = hex_to_ass(cfg.get(prefix + "_box_color"), "&H0000E5FF")
-        fs = int(cfg.get(prefix + "_size", 74))
-        if cfg.get(prefix + "_style", "box") == "box":
-            return (f"Style: {name},{font},{fs},{tc},{tc},{_with_alpha(bc, _aa(cfg.get(prefix + '_opacity', 100)))},"
-                    f"&H00000000,-1,0,0,0,100,100,0,0,3,{max(8, fs // 4)},0,{align},90,90,{mv},1")
-        return (f"Style: {name},{font},{fs},{tc},{tc},{bc},&H80000000,-1,0,0,0,100,100,0,0,1,"
-                f"{max(4, fs // 12)},3,{align},90,90,{mv},1")
+    hook_style, hook_spec = _label_spec(cfg, "hook", font, hook_mv)
+    cta_style, cta_spec = _label_spec(cfg, "cta", font, cta_mv)
     keywords = [k for k in clip.get("keywords", []) if k]
-
-    # style -> BorderStyle, Outline, Shadow, OutlineColour, BackColour, extra per-line tags
-    if style == "box":
-        border = (3, ow + 12, 0, _with_alpha(oc, aa), "&H00000000", "")
-    elif style == "glow":
-        border = (1, max(ow, 4), 0, oc, "&H00000000", r"\blur7")
-    elif style == "shadow":
-        border = (1, 0, 6, oc, _with_alpha(oc, aa), r"\blur2")
-    else:
-        border = (1, ow, 3 if ow else 0, oc, "&H80000000", "")
-    bs, bw, sh, occ, bcc, extra = border
+    bs, bw, sh, occ, bcc, extra = _border(style, oc, ow, aa)
 
     head = f"""[Script Info]
 ScriptType: v4.00+
@@ -325,8 +413,8 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,{font},{size},{c['fc']},{c['fc']},{occ},{bcc},-1,0,0,0,100,100,0,0,{bs},{bw},{sh},2,70,70,{cap_mv},1
-{label_style("Hook", "hook", 8, hook_mv)}
-{label_style("Cta", "cta", 2, cta_mv)}
+{hook_style}
+{cta_style}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -350,7 +438,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if anim == "type":
                     reveal = min(d * 0.75, 0.09 * n)
                     cs = {i: max(1, int(round(reveal * 100 * w["syl"] / n))) for i, w in enumerate(tk) if not w["space"]}
-                    text = "{" + extra + r"\2a&HFF&\shad0" + "}" + _line(tk, kw, cfg, c, reveal_cs=cs)
+                    hide = r"\2a&HFF&" + ("" if bs == 4 else r"\shad0")  # with a BorderStyle-4 box, \shad is its padding
+                    text = "{" + extra + hide + "}" + _line(tk, kw, cfg, c, reveal_cs=cs)
                     ev.append(f"Dialogue: 1,{_ass_time(t)},{_ass_time(t + d)},Cap,,0,0,0,,{text}")
                 elif active_on:
                     words = [i for i, w in enumerate(tk) if not w["space"]]
@@ -369,16 +458,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     hook = (clip.get("hook_text") or "").strip()
     if hook and cfg.get("hook_enabled", True):
         hd = min(float(cfg.get("hook_duration", 3)), total)
-        tags = _anim(cfg.get("hook_anim", "fade"), W // 2, hook_mv) or r"\fad(150,0)"
-        if r"\fad" not in tags:
-            tags += r"\fad(0,200)"
-        ev.append(f"Dialogue: 2,{_ass_time(0)},{_ass_time(hd)},Hook,,0,0,0,,{{{tags}}}{_esc(hook)}")
+        ev.append(_label_event(hook, keywords, hook_spec, 0, hd, W // 2, hook_mv, fade_out=True))
     cta = (clip.get("cta_text") or "").strip()
     cd = float(cfg.get("cta_duration", 3))
     if cta and cfg.get("cta_enabled", True) and total > cd + 0.5:
-        tags = _anim(cfg.get("cta_anim", "pop"), W // 2, H - cta_mv) or r"\fad(200,0)"
-        ev.append(f"Dialogue: 2,{_ass_time(total - cd)},{_ass_time(total)},Cta,,0,0,0,,{{{tags}}}{_esc(cta)}")
-    return head + "\n".join(ev) + "\n"
+        ev.append(_label_event(cta, keywords, cta_spec, total - cd, total, W // 2, H - cta_mv))
+    return head + "\n".join(e for e in ev if e) + "\n"
 
 
 # ---------------------------------------------------------------- ffmpeg
@@ -561,23 +646,3 @@ def preview_clip(src, at, sample_clip, cfg, out_mp4, work_dir, seconds=5.0):
     if r.returncode != 0:
         raise RuntimeError(r.stderr[-1000:])
     return out_mp4
-
-
-def preview_frame(src, at, sample_clip, cfg, out_png, work_dir):
-    """Still image of the current subtitle style (size, colors, position, line length) plus the hook label."""
-    os.makedirs(work_dir, exist_ok=True)
-    bg = _preview_bg(src, at, cfg, work_dir)
-    spans = [{"pi": 0, "out_s": 0.0, "out_e": 30.0, "text": sample_clip["text"], "kw": False, "jump": False}]
-    clip = {"keywords": sample_clip.get("keywords", []), "hook_text": sample_clip.get("hook_text", ""), "cta_text": ""}
-    ass = build_ass(clip, spans, 30.0, cfg).replace(r"\fscx78\fscy78", r"\fscx100\fscy100")
-    ass = ass.replace(r"{\fad(150,200)}", "")
-    with open(os.path.join(work_dir, "preview.ass"), "w", encoding="utf-8") as f:
-        f.write(ass)
-    _copy_fonts(work_dir)
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-i", bg,
-           "-vf", "subtitles=filename=preview.ass:fontsdir=fonts,scale=540:-2",
-           "-ss", "0.5", "-frames:v", "1", os.path.abspath(out_png)]
-    r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr[-1000:])
-    return out_png
