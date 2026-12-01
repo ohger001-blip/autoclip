@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 
 from config import APP_DIR
@@ -15,6 +16,10 @@ OUT_ROOT = os.path.join(APP_DIR, "outputs")
 FILE = "project.json"
 HEADERS = ["คลิป", "ชนิด", "เวลาในคลิปต้นฉบับ", "ข้อความ (แก้ได้)", "ภาพ"]
 COL_TIME, COL_TEXT, COL_MEDIA = 2, 3, 4
+MEDIA_DIR = "media"
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic", ".heif")
+VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")
+MAX_SIDE = 2160  # stored pictures are shrunk to this; plenty for a 1080x1920 frame with zoom
 
 
 def mmss(x):
@@ -197,7 +202,7 @@ def clips_from_table(proj, rows, df, strict=True):
             raise ValueError("ตารางไม่ตรงกับงานที่เปิดอยู่ (อย่าเพิ่มหรือลบแถวในตารางโดยตรง ใช้ปุ่มด้านบนแทน)")
         return clips
     ids = by_id(proj)
-    n_media = len(proj.get("media", []))
+    usable = {n for n, _, _ in media_items(proj)}
     for row, ((ci, kind, pi), text) in enumerate(zip(rows, texts), 1):
         if ci >= len(clips):
             continue
@@ -223,11 +228,13 @@ def clips_from_table(proj, rows, df, strict=True):
                 else:
                     ph["s"], ph["e"] = rng
             if media is not None:
-                m = re.sub(r"[^\d]", "", media[row - 1])
-                if m and 1 <= int(m) <= n_media:
+                found = re.search(r"\d+", media[row - 1])  # the first number in the cell ("2", "2.0", "ภาพ 2")
+                m = found.group(0) if found else ""
+                if m and int(m) in usable:
                     ph["media"] = int(m)
                 elif m and strict:
-                    raise ValueError(f"แถว {row}: ไม่มีภาพหมายเลข {m} (ตอนนี้มี {n_media} ภาพ)")
+                    have = ", ".join(str(n) for n in sorted(usable)) or "ยังไม่มี"
+                    raise ValueError(f"แถว {row}: ไม่มีภาพแทรกหมายเลข {m} (หมายเลขที่ใช้ได้: {have})")
                 else:
                     ph.pop("media", None)
     return clips
@@ -284,6 +291,34 @@ def duplicate_clip(proj, ci, title_suffix=" (สำเนา)"):
     return proj["clips"].index(new)
 
 
+def add_hook_variants(proj, ci, variants):
+    """Copies of clip `ci` that open differently (for A/B tests), placed right after it.
+
+    Each variant: {"style", "hook_text", "opening": [{"id", "text"}], "post_title"}. An opening phrase that is
+    already in the clip is moved to the front as it is (the user's text, cut points and insert stay); a new one
+    is added with the given text. Returns the indexes of the new clips.
+    """
+    src = proj["clips"][ci]
+    base = re.sub(r"\s*·\s*ฮุก.*$", "", src.get("title") or "").strip()
+    new = []
+    for k, v in enumerate(variants):
+        c = copy.deepcopy(src)
+        have = {}
+        for ph in c["phrases"]:
+            have.setdefault(ph.get("id"), ph)
+        ids = [o["id"] for o in v["opening"]]
+        head = [have[o["id"]] if o["id"] in have else {"id": o["id"], "text": o["text"]} for o in v["opening"]]
+        c["phrases"] = head + [ph for ph in c["phrases"] if ph.get("id") not in ids]
+        c["hook_text"] = v["hook_text"]
+        if v.get("post_title"):
+            c["post_title"] = v["post_title"]
+        else:
+            c.pop("post_title", None)  # the copied title belongs to the other opening
+        c["title"] = f"{base} · ฮุก {v.get('style') or chr(ord('B') + k)}".strip()
+        new.append(proj["clips"].index(add_clip(proj, c, after=ci + k)))
+    return new
+
+
 def delete_clip(proj, ci):
     if len(proj["clips"]) <= 1:
         raise ValueError("ต้องเหลืออย่างน้อย 1 คลิป")
@@ -314,3 +349,143 @@ def post_text(clip, link=""):
     if tags:
         parts.append(tags)
     return "\n\n".join(p for p in parts if p)
+
+
+# ---------------------------------------------------------------- inserts (product pictures / B-roll)
+def media_items(proj):
+    """[(number, entry, absolute path)] of the usable inserts. Numbers never change when one is removed."""
+    out = []
+    for n, m in enumerate(proj.get("media") or [], 1):
+        if m and not m.get("deleted"):
+            path = os.path.join(proj["dir"], m["file"])
+            if os.path.isfile(path):
+                out.append((n, m, path))
+    return out
+
+
+def media_for_render(proj):
+    return {n: {"path": path, "kind": m["kind"], "w": m.get("w"), "h": m.get("h")} for n, m, path in media_items(proj)}
+
+
+def media_thumb(proj, entry):
+    """Picture to show for an insert in the UI (videos have a still frame)."""
+    return os.path.join(proj["dir"], entry.get("thumb") or entry["file"])
+
+
+def _store_image(src, dst):
+    """Save `src` as an upright RGB JPEG no larger than MAX_SIDE. Returns (width, height)."""
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im)  # phone photos are often stored sideways with a rotation note
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                flat = Image.new("RGB", im.size, (255, 255, 255))  # transparent product cut-outs go on white
+                flat.paste(im, mask=im.split()[-1])
+                im = flat
+            else:
+                im = im.convert("RGB")
+            if max(im.size) > MAX_SIDE:
+                im.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
+            im.save(dst, "JPEG", quality=92)
+            return im.size
+    except Exception:  # a format Pillow cannot read here (e.g. HEIC): let ffmpeg try
+        r = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-frames:v", "1",
+                            "-vf", f"scale='min({MAX_SIDE},iw)':-2", "-q:v", "2", dst], capture_output=True)
+        size = _probe(dst) if r.returncode == 0 and os.path.isfile(dst) else None
+        if not size:
+            raise ValueError("เปิดไฟล์ภาพนี้ไม่ได้ ลองแปลงเป็น JPG หรือ PNG ก่อน")
+        return size["w"], size["h"]
+
+
+def _probe(path):
+    """{'w', 'h', 'dur'} of the first video stream as it is displayed (rotation applied); None if unreadable."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+                        "-of", "json", path], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        d = json.loads(r.stdout or "{}")
+        st = d["streams"][0]
+        w, h = int(st["width"]), int(st["height"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    rot = (st.get("tags") or {}).get("rotate")
+    for sd in st.get("side_data_list") or []:
+        rot = sd.get("rotation", rot)
+    try:
+        if abs(int(float(rot or 0))) % 180 == 90:
+            w, h = h, w
+    except ValueError:
+        pass
+    try:
+        dur = float(st.get("duration") or (d.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        dur = 0.0
+    return {"w": w, "h": h, "dur": round(dur, 2)}
+
+
+def add_media(proj, src, name=None):
+    """Copy a picture or a video into the project as an insert. Returns its number."""
+    name = name or os.path.basename(src)
+    ext = os.path.splitext(name)[1].lower()
+    folder = os.path.join(proj["dir"], MEDIA_DIR)
+    os.makedirs(folder, exist_ok=True)
+    n = len(proj.setdefault("media", [])) + 1
+    if ext in VIDEO_EXT:
+        rel = f"{MEDIA_DIR}/{n:02d}{ext}"
+        dst = os.path.join(proj["dir"], rel)
+        shutil.copy2(src, dst)
+        info = _probe(dst)
+        if not info:
+            os.remove(dst)
+            raise ValueError(f"เปิดไฟล์วิดีโอ {name} ไม่ได้")
+        entry = {"file": rel, "kind": "video", "name": name, **info}
+        thumb = f"{MEDIA_DIR}/{n:02d}.thumb.jpg"
+        r = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{min(0.5, info['dur'] / 2):.2f}",
+                            "-i", dst, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4",
+                            os.path.join(proj["dir"], thumb)], capture_output=True)
+        if r.returncode == 0:
+            entry["thumb"] = thumb
+    elif ext in IMAGE_EXT:
+        rel = f"{MEDIA_DIR}/{n:02d}.jpg"
+        w, h = _store_image(src, os.path.join(proj["dir"], rel))
+        entry = {"file": rel, "kind": "image", "name": name, "w": w, "h": h}
+    else:
+        raise ValueError(f"{name}: ใช้ได้เฉพาะไฟล์ภาพ (jpg, png, webp) หรือวิดีโอ (mp4, mov)")
+    proj["media"].append(entry)
+    return n
+
+
+def remove_media(proj, number):
+    """Delete an insert and take it off every row that used it. The other numbers stay as they are."""
+    items = proj.get("media") or []
+    if not 1 <= number <= len(items) or not items[number - 1] or items[number - 1].get("deleted"):
+        raise ValueError("ไม่พบภาพแทรกหมายเลขนี้")
+    m = items[number - 1]
+    for rel in (m.get("file"), m.get("thumb")):
+        try:
+            if rel:
+                os.remove(os.path.join(proj["dir"], rel))
+        except OSError:
+            pass
+    items[number - 1] = {"deleted": True, "name": m.get("name", "")}
+    used = 0
+    for c in proj["clips"]:
+        for ph in c["phrases"]:
+            if ph.get("media") == number:
+                ph.pop("media")
+                used += 1
+    return used
+
+
+def set_media(proj, ci, pi, number):
+    """Put insert `number` on one subtitle row (None takes it off)."""
+    ph = proj["clips"][ci]["phrases"][pi]
+    if number is None:
+        ph.pop("media", None)
+    elif number in {n for n, _, _ in media_items(proj)}:
+        ph["media"] = int(number)
+    else:
+        raise ValueError("ไม่พบภาพแทรกหมายเลขนี้")
+    return _row_of(proj, ci, "sub", pi)

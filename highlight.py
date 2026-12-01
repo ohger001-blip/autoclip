@@ -94,6 +94,89 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syll
     return {"product": data.get("product", ""), "clips": clips}
 
 
+HOOK_TOOL = {
+    "name": "submit_hooks",
+    "description": "Submit alternative openings for one short clip.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "variants": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "style": {"type": "string", "description": "Hook type in 1-3 Thai words, e.g. คำถาม, ราคา, ปัญหา, ผลลัพธ์ก่อน, เปรียบเทียบ"},
+                        "hook_text": {"type": "string", "description": "On-screen hook for the first 3 s, max ~30 Thai chars; ' | ' = line break"},
+                        "opening": {
+                            "type": "array",
+                            "description": "1-2 transcript phrases to play FIRST, in play order",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "integer"},
+                                    "text": {"type": "string", "description": "Corrected subtitle text for the phrase, lines separated with ' | '"},
+                                },
+                                "required": ["id", "text"],
+                            },
+                        },
+                        "post_title": {"type": "string", "description": "Public post title in Thai for this version, max 60 characters, no hashtags"},
+                    },
+                    "required": ["style", "hook_text", "opening"],
+                },
+            },
+        },
+        "required": ["variants"],
+    },
+}
+
+HOOK_SYSTEM = """You are a senior short-form video editor for Thai affiliate marketing (TikTok Shop, Shopee Video, Reels, Shorts).
+You receive a product-review transcript split into numbered phrases with timestamps, and ONE finished short clip
+cut from it. Write alternative OPENINGS for A/B testing. Everything after the opening stays as it is.
+
+Rules:
+- Each version opens with 1-2 phrases taken from the transcript (inside or outside the clip) that stop the scroll
+  when heard first: a bold claim, the price, a problem the viewer has, a surprising result, a question.
+  The opening must be a complete thought on its own and lead naturally into the rest of the clip.
+- The versions must differ from the current opening and from each other in hook TYPE, not just in wording.
+- Prefer short opening phrases (under about 4 seconds each).
+- hook_text is the on-screen label of the first seconds: punchy, max ~30 Thai characters.
+- Never invent claims, prices or promotions that were not spoken. Subtitle text corrects spelling only.
+- Subtitle line breaks: put ' | ' between on-screen lines, at natural Thai phrase boundaries."""
+
+
+def propose_hooks(phrases, clip, n, context, model, log=print, syllables=6, glossary_note=""):
+    """Ask Claude for `n` different openings of one clip. Returns the usable ones:
+    [{"style", "hook_text", "opening": [{"id", "text"}], "post_title"}]."""
+    by_id = {p["id"]: p for p in phrases}
+    lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
+    now = "\n".join(f"  [{ph.get('id', '-')}] {ph.get('text', '')}" for ph in clip.get("phrases", []))
+    user = (
+        f"Product context from the seller (may be empty): {context or '-'}\n\n"
+        f"Transcript phrases:\n{lines}\n\n"
+        f"The clip as it is now (phrases in play order):\n{now}\n"
+        f"Its on-screen hook now: {clip.get('hook_text') or '-'}\n\n"
+        f"Write {n} alternative opening(s). Subtitle lines: about {syllables} Thai syllables each.\n"
+        + (glossary_note + "\n" if glossary_note else "")
+    )
+    data = _ask(anthropic.Anthropic(), model, user, log, system=HOOK_SYSTEM, tool=HOOK_TOOL, key="variants")
+    current = [ph.get("id") for ph in clip.get("phrases", [])]
+    out, seen = [], set()
+    for v in data.get("variants", []):
+        opening, ids = [], []
+        for o in v.get("opening") or []:
+            pid = o.get("id")
+            if pid in by_id and pid not in ids:
+                ids.append(pid)
+                opening.append({"id": pid, "text": _fix_breaks((o.get("text") or by_id[pid]["text"]).strip(), syllables)})
+        opening, ids = opening[:2], ids[:2]
+        if not opening or current[:len(ids)] == ids or tuple(ids) in seen or not (v.get("hook_text") or "").strip():
+            continue  # nothing usable, the same opening as now, or a repeat of another version
+        seen.add(tuple(ids))
+        out.append({"style": (v.get("style") or "").strip()[:24], "hook_text": v["hook_text"].strip(),
+                    "opening": opening, "post_title": (v.get("post_title") or "").strip()})
+    return out[:n]
+
+
 def _extract(resp, tool=None, key="clips"):
     tool = tool or TOOL
     for b in resp.content:

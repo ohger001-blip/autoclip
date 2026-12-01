@@ -62,7 +62,7 @@ def fix_clips(clips, g):
         return t
 
     for c in clips:
-        for key in ("hook_text", "cta_text", "caption", "title"):
+        for key in ("hook_text", "cta_text", "caption", "title", "post_title"):
             if c.get(key):
                 c[key] = f(c[key])
         c["keywords"] = [f(k) for k in c.get("keywords", [])]

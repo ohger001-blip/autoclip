@@ -542,7 +542,7 @@ def _ffmpeg_major():
 PRICE_RE = re.compile(r"\d|ราคา|บาท|ลด|ส่วนลด|โปร|ถูก|%|฿|คุ้ม")
 
 
-def sfx_events(spans, total, lib, cfg, use_sfx):
+def sfx_events(spans, total, lib, cfg, use_sfx, media_at=()):
     """(path, time, volume) for every sound effect, following the per-event choices in cfg."""
     if not use_sfx or not lib:
         return []
@@ -570,14 +570,71 @@ def sfx_events(spans, total, lib, cfg, use_sfx):
                 add("sfx_keyword", "accent", sp["out_s"], 0.7)
         if cfg.get("animation") == "type":
             add("sfx_typing", "accent", sp["out_s"], 0.25)
+    for at in media_at:
+        if at > 0.3:  # at the very start the opening sound is enough
+            add("sfx_media", "transition", at, 0.5)
     cd = float(cfg.get("cta_duration", 3))
     if cfg.get("cta_enabled", True) and total > cd + 0.5:
         add("sfx_cta", "end", total - cd, 0.8)
     return ev
 
 
+# ---------------------------------------------------------------- inserts (product pictures / B-roll)
+def media_intervals(spans, media):
+    """[(item, out_s, out_e)]: where each insert shows on the clip timeline.
+
+    `media` maps the number written on a subtitle row to {"path", "kind", "w", "h"}. Neighbouring rows with
+    the same number become one stretch, so a picture stays up (and a video keeps playing) across them.
+    """
+    out = []
+    for sp in spans:
+        item = (media or {}).get(sp.get("media"))
+        if not item or not os.path.isfile(item["path"]):
+            continue
+        if out and out[-1][0] is item and abs(out[-1][2] - sp["out_s"]) < 0.02:
+            out[-1] = (item, out[-1][1], sp["out_e"])
+        else:
+            out.append((item, sp["out_s"], sp["out_e"]))
+    return out
+
+
+def _media_filters(j, idx, item, s, e, cfg, W, H, fps):
+    """Filter chains that turn input `idx` into [m{j}] (timed to start at `s`), plus where to overlay it (x, y)."""
+    d = max(e - s, 0.1)
+    grow = 0.06 if (item["kind"] == "image" and cfg.get("media_zoom", True)) else 0.0
+    push = (f",scale=w='2*trunc(iw*(1+{grow}*t/{d:.3f})/2)':h='2*trunc(ih*(1+{grow}*t/{d:.3f})/2)':eval=frame"
+            if grow else "")  # slow push-in: the scaled size changes every frame, the overlay keeps it centred
+    src = f"[{idx}:v]fps={fps},format=yuv420p,setsar=1"
+    shift = f"setpts=PTS-STARTPTS+{s:.3f}/TB"
+    if cfg.get("media_mode") == "card":
+        b = max(2, _even(W / 108))  # white frame around the card: 10 px on a 1080-wide clip
+        cw = _even(W * min(max(int(cfg.get("media_card_size", 80)), 30), 100) / 100) - 2 * b
+        ch = _even(H * 0.46)
+        pop = ("scale=w='2*trunc(iw*min(1,0.86+0.14*t/0.16)/2)':h='2*trunc(ih*min(1,0.86+0.14*t/0.16)/2)':eval=frame")
+        f_out = max(d - 0.14, 0.0)
+        # the size-changing pop comes last: only the overlay has to cope with frames of varying size
+        chain = (f"{src},scale={cw}:{ch}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                 f"pad=iw+{2 * b}:ih+{2 * b}:{b}:{b}:color=white,format=yuva420p,"
+                 f"fade=t=in:st=0:d=0.14:alpha=1,fade=t=out:st={f_out:.3f}:d=0.14:alpha=1,{pop},{shift}[m{j}]")
+        cy = H * min(max(int(cfg.get("media_card_pos", 38)), 5), 95) / 100
+        return [chain], "(W-w)/2", f"{cy:.0f}-h/2"
+    fit = cfg.get("media_fit", "auto")
+    if fit == "auto":  # a picture already close to 9:16 fills the frame; anything else is shown whole
+        ar = (item.get("w") or 0) / max(item.get("h") or 1, 1)
+        fit = "cover" if 0.45 <= ar <= 0.70 else "contain"
+    if fit == "cover":
+        chain = f"{src},scale={W}:{H}:force_original_aspect_ratio=increase:force_divisible_by=2{push},{shift}[m{j}]"
+        return [chain], "(W-w)/2", "(H-h)/2"
+    bw, bh = _even(W / 4), _even(H / 4)  # the blurred backdrop is made small, then enlarged: fast and soft
+    return [f"{src},split=2[mb{j}][mf{j}]",
+            f"[mb{j}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=10:2,"
+            f"scale={W}:{H},eq=brightness=-0.10[mbg{j}]",
+            f"[mf{j}]scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2{push}[mfg{j}]",
+            f"[mbg{j}][mfg{j}]overlay=x='(W-w)/2':y='(H-h)/2',{shift}[m{j}]"], "0", "0"
+
+
 def render_clip(src, clip, by_id, out_path, work_dir, cfg, sfx, music=None,
-                subtitles=True, use_sfx=True, zoom=True, log=print):
+                subtitles=True, use_sfx=True, zoom=True, log=print, media=None):
     os.makedirs(work_dir, exist_ok=True)
     if not zoom:
         cfg = {**cfg, "zoom_alt": 1.0, "zoom_punch": 1.0}
@@ -602,11 +659,22 @@ def render_clip(src, clip, by_id, out_path, work_dir, cfg, sfx, music=None,
                   f"afade=t=in:d={fade:.3f},afade=t=out:st={d - fade:.3f}:d={fade:.3f}[a{i}]")
     n = len(pieces)
     fl.append("".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[vc][ac]")
-    fl.append("[vc]subtitles=filename=subs.ass:fontsdir=fonts[vout]")
 
-    idx = n
+    # inserts go over the cut video and under the subtitles; the voice track is untouched
+    idx, cur = n, "vc"
+    stretches = media_intervals(spans, media)
+    for j, (item, s, e) in enumerate(stretches):
+        take = ["-loop", "1", "-framerate", str(fps)] if item["kind"] == "image" else ["-stream_loop", "-1"]
+        args += [*take, "-t", f"{e - s + 0.2:.3f}", "-i", os.path.abspath(item["path"])]
+        chains, x, y = _media_filters(j, idx, item, s, e, cfg, W, H, fps)
+        fl += chains
+        fl.append(f"[{cur}][m{j}]overlay=x='{x}':y='{y}':enable='between(t,{s:.3f},{e:.3f})':eof_action=pass[vm{j}]")
+        cur = f"vm{j}"
+        idx += 1
+    fl.append(f"[{cur}]subtitles=filename=subs.ass:fontsdir=fonts[vout]")
+
     mix = ["[voice]"]
-    events = sfx_events(spans, total, sfx, cfg, use_sfx)
+    events = sfx_events(spans, total, sfx, cfg, use_sfx, [s for _, s, _ in stretches])
     if music:
         fl.append("[ac]asplit=2[voice][sc]")
     else:
@@ -667,8 +735,8 @@ def _preview_bg(src, at, cfg, work_dir):
     return bg
 
 
-def preview_clip(src, at, sample_clip, cfg, out_mp4, work_dir, seconds=5.0):
-    """Short looping MP4 that shows the current subtitle style and animation."""
+def preview_clip(src, at, sample_clip, cfg, out_mp4, work_dir, seconds=5.0, media_item=None):
+    """Short looping MP4 that shows the current subtitle style and animation (and, if given, an insert)."""
     os.makedirs(work_dir, exist_ok=True)
     bg = _preview_bg(src, at, cfg, work_dir)
     spans = [{"pi": 0, "out_s": 0.0, "out_e": seconds, "text": sample_clip["text"], "kw": False, "jump": False}]
@@ -679,10 +747,22 @@ def preview_clip(src, at, sample_clip, cfg, out_mp4, work_dir, seconds=5.0):
     with open(os.path.join(work_dir, "preview.ass"), "w", encoding="utf-8") as f:
         f.write(ass)
     _copy_fonts(work_dir)
+    subs = "subtitles=filename=preview.ass:fontsdir=fonts:original_size=1080x1920"
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-framerate", "30", "-t", f"{seconds}",
-           "-i", bg, "-vf", "scale=540:960,subtitles=filename=preview.ass:fontsdir=fonts:original_size=1080x1920",
-           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p", "-an",
-           os.path.abspath(out_mp4)]
+           "-i", bg]
+    if media_item and os.path.isfile(media_item["path"]):
+        s, e = 0.6, seconds - 0.8  # the insert comes and goes, so its entrance is visible on every loop
+        take = ["-loop", "1", "-framerate", "30"] if media_item["kind"] == "image" else ["-stream_loop", "-1"]
+        cmd += [*take, "-t", f"{e - s + 0.2:.3f}", "-i", os.path.abspath(media_item["path"])]
+        chains, x, y = _media_filters(0, 1, media_item, s, e, cfg, 540, 960, 30)
+        graph = ";".join(["[0:v]scale=540:960[pb]", *chains,
+                          f"[pb][m0]overlay=x='{x}':y='{y}':enable='between(t,{s:.3f},{e:.3f})':eof_action=pass,"
+                          f"{subs}[pv]"])
+        cmd += ["-filter_complex", graph, "-map", "[pv]"]
+    else:
+        cmd += ["-vf", "scale=540:960," + subs]
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p", "-an",
+            os.path.abspath(out_mp4)]
     r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise RuntimeError(r.stderr[-1000:])

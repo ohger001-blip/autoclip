@@ -39,9 +39,15 @@ DEFAULTS = {
     "cta_text_color": "#FFFFFF", "cta_box_color": "#EE2A2A", "cta_highlight_color": "#FFE500",
     "cta_outline_width": 6, "cta_opacity": 100, "cta_keyword_fx": "none",
     "cta_pos_pct": 40, "cta_duration": 3.0,
+    # Inserts: product pictures / B-roll shown over the talking head on chosen subtitle rows (the voice goes on)
+    "media_mode": "full",        # full = cut to the picture | card = floating card, the speaker stays visible
+    "media_fit": "auto",         # full screen: auto | cover (crop to fill) | contain (whole picture on a blurred copy)
+    "media_zoom": True,          # slow push-in on still pictures
+    "media_card_pos": 38,        # card centre, % from the top
+    "media_card_size": 80,       # card width, % of the frame
     # Sound effects per event: a built-in name (see sfx.LABELS), a file name in sfx/, "random" or "none"
     "sfx_level": 100, "sfx_open": "whoosh_fast", "sfx_cut": "whoosh_soft", "sfx_keyword": "pop",
-    "sfx_price": "cash", "sfx_cta": "ding", "sfx_typing": "typing",
+    "sfx_price": "cash", "sfx_cta": "ding", "sfx_typing": "typing", "sfx_media": "camera",
     # Zoom (1.0 = none). Alternating zoom hides jump cuts; punch zoom marks keyword lines.
     "zoom_alt": 1.08,
     "zoom_punch": 1.16,
@@ -87,7 +93,8 @@ STYLE_KEYS = (["font", "caption_size", "caption_syllables", "caption_pos_pct", "
                "outline_width", "highlight_color", "text_style", "bg_opacity", "animation", "keyword_fx",
                "active_word", "active_color", "caption_timing"]
               + [f"{p}_{k}" for p in ("hook", "cta") for k in LABEL_KEYS]
-              + ["sfx_level", "sfx_open", "sfx_cut", "sfx_keyword", "sfx_price", "sfx_cta", "sfx_typing"])
+              + ["media_mode", "media_fit", "media_zoom", "media_card_pos", "media_card_size"]
+              + ["sfx_level", "sfx_open", "sfx_cut", "sfx_keyword", "sfx_price", "sfx_cta", "sfx_typing", "sfx_media"])
 
 FONTS = ["Kanit", "Prompt", "Mitr", "Chakra Petch", "Bai Jamjuree", "Leelawadee UI"]
 

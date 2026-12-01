@@ -35,20 +35,21 @@ import post_ui  # noqa: E402
 import project  # noqa: E402
 import sfx as sfxlib  # noqa: E402
 from config import FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, save_settings  # noqa: E402
-from highlight import select_clips  # noqa: E402
+from highlight import propose_hooks, select_clips  # noqa: E402
 from render import preview_clip, render_clip, smart_split  # noqa: E402
 from sfx import ensure_sfx  # noqa: E402
 from transcribe import build_phrases, transcribe  # noqa: E402
 
-NCOL = 4  # table columns shown: clip, kind, time, text
+NCOL = 5  # table columns: clip, kind, time, text, insert number
 HEADERS = project.HEADERS[:NCOL]
 SFX_DIR = os.path.join(APP_DIR, "sfx")
 SFX_EVENTS = [("sfx_open", "ตอนเปิดคลิป", "open"), ("sfx_cut", "ตอนตัดข้ามท่อน", "transition"),
               ("sfx_keyword", "ท่อนที่มีคีย์เวิร์ด", "accent"), ("sfx_price", "ท่อนพูดถึงราคา / โปร / ตัวเลข", "money"),
-              ("sfx_cta", "ตอนป้าย CTA ขึ้น", "end"), ("sfx_typing", "เสียงพิมพ์ (เฉพาะเอฟเฟคพิมพ์ดีด)", "accent")]
+              ("sfx_cta", "ตอนป้าย CTA ขึ้น", "end"), ("sfx_typing", "เสียงพิมพ์ (เฉพาะเอฟเฟคพิมพ์ดีด)", "accent"),
+              ("sfx_media", "ตอนภาพแทรกขึ้น", "transition")]
 INT_KEYS = {"sfx_level", "caption_size", "caption_syllables", "caption_pos_pct", "outline_width", "bg_opacity",
             "hook_size", "hook_opacity", "hook_pos_pct", "hook_outline_width",
-            "cta_size", "cta_opacity", "cta_pos_pct", "cta_outline_width"}
+            "cta_size", "cta_opacity", "cta_pos_pct", "cta_outline_width", "media_card_pos", "media_card_size"}
 FONT_SAME = "ตามฟอนต์ซับ"  # label font choice meaning "use the subtitle font" (stored as "")
 
 ANIM_LABELS = {"ไม่มี": "none", "เด้ง (Pop)": "pop", "เด้งดึ๋ง (Bounce)": "bounce", "ลอยขึ้น (Slide up)": "slide",
@@ -57,6 +58,8 @@ STYLE_LABELS = {"ขอบ": "outline", "กล่องพื้นหลัง
 KW_LABELS = {"ไม่ไฮไลท์": "none", "เปลี่ยนสี": "color", "เปลี่ยนสี + ใหญ่ขึ้น": "color_big",
              "เปลี่ยนสี + เด้ง": "color_pop"}
 TIMING_LABELS = {"ตามเสียงพูดจริง (แนะนำ)": "word", "เฉลี่ยตามจำนวนพยางค์": "even"}
+MEDIA_MODE_LABELS = {"เต็มจอ (ตัดภาพไปที่สินค้า)": "full", "การ์ดลอย (ยังเห็นคนพูด)": "card"}
+MEDIA_FIT_LABELS = {"อัตโนมัติ": "auto", "ครอบเต็มจอ (ตัดขอบภาพ)": "cover", "เห็นทั้งภาพ + พื้นหลังเบลอ": "contain"}
 NO_PROJECT = "ยังไม่มีงานที่เปิดอยู่ กดวิเคราะห์ หรือเปิดงานเดิมในแท็บ ① ก่อน"
 
 
@@ -77,6 +80,9 @@ def _style(*vals):
     d["text_style"] = STYLE_LABELS.get(d["text_style"], d["text_style"])
     d["keyword_fx"] = KW_LABELS.get(d["keyword_fx"], d["keyword_fx"])
     d["caption_timing"] = TIMING_LABELS.get(d["caption_timing"], d["caption_timing"])
+    d["media_mode"] = MEDIA_MODE_LABELS.get(d["media_mode"], d["media_mode"])
+    d["media_fit"] = MEDIA_FIT_LABELS.get(d["media_fit"], d["media_fit"])
+    d["media_zoom"] = bool(d["media_zoom"])
     d["active_word"] = bool(d["active_word"])
     for p in ("hook", "cta"):
         d[p + "_anim"] = ANIM_LABELS.get(d[p + "_anim"], d[p + "_anim"])
@@ -99,6 +105,10 @@ def _ui_value(key, value):
         return _label(KW_LABELS, value)
     if key == "caption_timing":
         return _label(TIMING_LABELS, value)
+    if key == "media_mode":
+        return _label(MEDIA_MODE_LABELS, value)
+    if key == "media_fit":
+        return _label(MEDIA_FIT_LABELS, value)
     if base == "font":
         return value or FONT_SAME
     return value
@@ -170,12 +180,22 @@ def _describe(proj, row):
     return f"แถวที่เลือก: **คลิป {project.clip_label(proj['clips'][ci])} · {what}**"
 
 
+def _media_view(proj):
+    """(gallery items, number dropdown) of the project's inserts."""
+    items = project.media_items(proj) if proj else []
+    gal = [(project.media_thumb(proj, m), f"{n}" + (" · วิดีโอ" if m["kind"] == "video" else "")) for n, m, _ in items]
+    choices = [(f"{n} · {str(m.get('name', ''))[:30]}" + (" (วิดีโอ)" if m["kind"] == "video" else ""), n)
+               for n, m, _ in items]
+    return gal, gr.update(choices=choices, value=choices[-1][1] if choices else None)
+
+
 def _loaded(proj, msg):
     """Outputs after a project was created or opened (order = LOAD_OUTS)."""
     src = proj["src"] if os.path.isfile(proj.get("src") or "") else None
     return (msg, _table_value(proj), proj, gr.Tabs(selected="edit"), src,
             gr.update(choices=_phrase_choices(proj), value=None), None, _describe(proj, None),
-            proj.get("context", ""), gr.update(choices=project.list_projects(), value=proj["dir"]))
+            proj.get("context", ""), gr.update(choices=project.list_projects(), value=proj["dir"]),
+            *_media_view(proj))
 
 
 def _idle(msg, n):
@@ -190,7 +210,7 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
     def idle():
-        return _idle("\n".join(logs), 10)
+        return _idle("\n".join(logs), 12)
 
     src = _path(video)
     if not src:
@@ -353,6 +373,27 @@ def op_del_clip(state, table, sel_row, confirmed):
     return _end_edit(state, None)
 
 
+def op_hooks(state, table, sel_row, n, syl, progress=gr.Progress()):
+    """Ask Claude for other openings of the selected clip and add each as a new clip (for A/B tests)."""
+    ci, kind, pi = _begin_edit(state, table, sel_row)
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise gr.Error("ไม่พบ ANTHROPIC_API_KEY ในไฟล์ .env")
+    clip = state["clips"][ci]
+    progress(0.3, desc="Claude กำลังคิดฮุกแบบอื่น (ประมาณ 10–40 วินาที)")
+    g = glossary.load()
+    try:
+        variants = propose_hooks(state["phrases"], clip, int(n), state.get("context", ""), CFG["claude_model"],
+                                 lambda m: None, int(syl), glossary.claude_note(g))
+    except Exception as e:
+        raise gr.Error(f"สร้างฮุกไม่สำเร็จ: {str(e)[:300]}")
+    if not variants:
+        raise gr.Error("Claude ไม่ได้เสนอฮุกที่ต่างจากเดิม ลองกดอีกครั้ง")
+    new = project.add_hook_variants(state, ci, variants)
+    glossary.fix_clips([state["clips"][i] for i in new], g)
+    gr.Info(f"เพิ่ม {len(new)} เวอร์ชัน: " + ", ".join(project.clip_label(state["clips"][i]) for i in new))
+    return _end_edit(state, project._row_of(state, new[0], "hook"))
+
+
 def resplit(state, table, syl):
     """Re-break every subtitle row automatically (overwrites manual '|' edits)."""
     if not state:
@@ -366,6 +407,68 @@ def resplit(state, table, syl):
     project.save(state)
     gr.Info(f"แบ่งวรรคใหม่ {n} แถว (ประมาณ {int(syl)} พยางค์ต่อบรรทัด)")
     return state, _table_value(state)
+
+
+# ---------------------------------------------------------------- inserts (product pictures / B-roll)
+def media_upload(state, table, files):
+    if not state:
+        raise gr.Error(NO_PROJECT)
+    project.commit(state, state.get("rows"), table, strict=False)
+    added, bad = [], []
+    for f in files or []:
+        path = _path(f)
+        try:
+            added.append(project.add_media(state, path, os.path.basename(path)))
+        except ValueError as e:
+            bad.append(str(e))
+        except Exception as e:  # e.g. disk full, unreadable file
+            bad.append(f"{os.path.basename(path)}: {str(e)[:120]}")
+    project.save(state)
+    if bad:
+        gr.Warning(" · ".join(bad)[:400])
+    if added:
+        gr.Info(f"เพิ่มภาพแทรกหมายเลข {', '.join(map(str, added))} แล้ว")
+    return (state, *_media_view(state), None)
+
+
+def media_assign(state, table, sel_row, number):
+    ci, kind, pi = _begin_edit(state, table, sel_row)
+    if kind != "sub":
+        raise gr.Error("เลือกแถวซับก่อน (ภาพแทรกใช้กับแถวซับ)")
+    if number is None:
+        raise gr.Error("ยังไม่มีภาพแทรก อัปโหลดภาพหรือวิดีโอสินค้าก่อน")
+    try:
+        row = project.set_media(state, ci, pi, int(number))
+    except ValueError as e:
+        raise gr.Error(str(e))
+    return _end_edit(state, row)
+
+
+def media_clear(state, table, sel_row):
+    ci, kind, pi = _begin_edit(state, table, sel_row)
+    if kind != "sub":
+        raise gr.Error("เลือกแถวซับที่จะเอาภาพออก")
+    return _end_edit(state, project.set_media(state, ci, pi, None))
+
+
+def media_delete(state, table, number, confirmed):
+    if not confirmed or number is None or not state:
+        return state, gr.update(), gr.update(), gr.update()
+    project.commit(state, state.get("rows"), table, strict=False)
+    try:
+        used = project.remove_media(state, int(number))
+    except ValueError as e:
+        raise gr.Error(str(e))
+    project.save(state)
+    gr.Info(f"ลบภาพแทรกหมายเลข {number} แล้ว" + (f" และเอาออกจาก {used} แถวที่ใช้อยู่" if used else ""))
+    return (state, _table_value(state), *_media_view(state))
+
+
+def media_pick(state, evt: gr.SelectData):
+    """Clicking a picture in the gallery selects its number."""
+    items = project.media_items(state) if state else []
+    i = evt.index if isinstance(evt.index, int) else (evt.index or [0])[0]
+    return items[i][0] if 0 <= i < len(items) else gr.update()
 
 
 # ---------------------------------------------------------------- glossary
@@ -395,8 +498,9 @@ def gloss_apply(state, table, terms, pairs):
 
 
 # ---------------------------------------------------------------- ③ preview
-def preview(state, video, table, *style_vals):
-    """Live preview: a short looping clip, re-rendered whenever a style control changes."""
+def preview(state, video, table, *style_vals, with_media=False):
+    """Live preview: a short looping clip, re-rendered whenever a style control changes.
+    with_media: also show the project's first insert, so the insert settings can be judged."""
     cfg = {**CFG, **_style(*style_vals)}
     sample = {"text": "ตัวอย่างซับ ราคาแค่ 990 บาท คุ้มมาก", "keywords": ["990", "ตะกร้า"],
               "hook_text": "ตัวอย่างป้ายฮุก | ลดเหลือ 990 บาท", "cta_text": "กดตะกร้าเลย"}
@@ -422,8 +526,16 @@ def preview(state, video, table, *style_vals):
                 os.remove(os.path.join(work, fn))
             except OSError:
                 pass
+    item = None
+    if with_media:
+        ready = project.media_for_render(state) if state else {}
+        if ready:
+            item = ready[min(ready)]
+        else:
+            gr.Info("ยังไม่มีภาพแทรกในงานนี้ อัปโหลดที่แท็บ ② เพื่อดูตัวอย่าง")
     try:
-        return preview_clip(src, at, sample, cfg, os.path.join(work, f"preview_{time.time_ns()}.mp4"), work)
+        return preview_clip(src, at, sample, cfg, os.path.join(work, f"preview_{time.time_ns()}.mp4"), work,
+                            media_item=item)
     except Exception as e:
         gr.Warning(f"สร้างตัวอย่างไม่สำเร็จ: {str(e)[:200]}")
         return None
@@ -433,8 +545,10 @@ def preview(state, video, table, *style_vals):
 def _sig(clip, style):
     """Fingerprint of what a clip would render to - tells whether its rendered file is still current."""
     core = {k: clip.get(k) for k in ("hook_text", "keywords", "cta_text", "phrases")}
-    raw = json.dumps([core, {k: style.get(k) for k in STYLE_KEYS if not k.startswith("sfx_")}],
-                     ensure_ascii=False, sort_keys=True)
+    uses_media = any(ph.get("media") for ph in clip.get("phrases", []))
+    look = {k: style.get(k) for k in STYLE_KEYS
+            if not k.startswith("sfx_") and (uses_media or not k.startswith("media_"))}
+    raw = json.dumps([core, look], ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
@@ -513,6 +627,7 @@ def render_sel(state, table, picks, cta_all, music, subtitles, use_sfx, zoom, *s
         return
 
     ids = project.by_id(state)
+    media = project.media_for_render(state)
     sfx = ensure_sfx(SFX_DIR, log)
     try:
         for i, clip in enumerate(todo, 1):
@@ -526,7 +641,7 @@ def render_sel(state, table, picks, cta_all, music, subtitles, use_sfx, zoom, *s
             try:
                 dur = render_clip(state["src"], job, ids, out_path,
                                   os.path.join(state["dir"], f"_work{int(clip['uid']):02d}"), cfg, sfx,
-                                  _path(music), subtitles, use_sfx, zoom, log)
+                                  _path(music), subtitles, use_sfx, zoom, log, media=media)
             except Exception as e:
                 log(f"  คลิป {clip['uid']} เรนเดอร์ไม่สำเร็จ: {e}")
                 continue
@@ -760,8 +875,30 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                         insert_btn = gr.Button("＋ แทรกท่อน", scale=1)
                     table = gr.Dataframe(headers=HEADERS, datatype=["str"] * NCOL, interactive=True,
                                          wrap=True, static_columns=[0, 1], elem_id="sub-table",
-                                         column_widths=["18%", "14%", "14%", "54%"], show_label=False,
+                                         column_widths=["16%", "12%", "14%", "50%", "8%"], show_label=False,
                                          max_height=600)
+                    with gr.Accordion("ภาพ / วิดีโอสินค้าแทรกในคลิป (B-roll)", open=False):
+                        gr.Markdown("อัปโหลดภาพหรือวิดีโอสินค้า แต่ละไฟล์จะได้หมายเลข → คลิกแถวซับในตาราง แล้วกด "
+                                    "**ใส่ภาพนี้ที่แถวที่เลือก** (หรือพิมพ์หมายเลขในช่อง **ภาพ** ของแถวนั้นเอง) · "
+                                    "แถวติดกันที่ใช้หมายเลขเดียวกันจะแสดงภาพต่อเนื่องกัน · เสียงพูดและซับยังอยู่ครบ · "
+                                    "รูปแบบการแสดง (เต็มจอ / การ์ดลอย) ปรับที่แท็บ ③ → ภาพแทรก")
+                        media_up = gr.File(label="เพิ่มภาพ / วิดีโอ (เลือกได้หลายไฟล์)", file_count="multiple",
+                                           file_types=["image", "video", ".heic", ".heif"], height=110)
+                        media_gal = gr.Gallery(label="ภาพแทรกของงานนี้ (ตัวเลข = หมายเลขที่ใช้ในตาราง)", columns=6,
+                                               height=210, object_fit="contain", allow_preview=False,
+                                               fit_columns=False, interactive=False, elem_id="media-gal")
+                        with gr.Row(equal_height=True, elem_classes="toolbar"):
+                            media_dd = gr.Dropdown([], value=None, label="ภาพหมายเลข", scale=3)
+                            media_set_btn = gr.Button("ใส่ภาพนี้ที่แถวที่เลือก", scale=3, variant="primary")
+                            media_clr_btn = gr.Button("เอาภาพออกจากแถว", scale=2)
+                            media_del_btn = gr.Button("ลบภาพนี้", scale=2, variant="stop")
+                    with gr.Accordion("ฮุกหลายเวอร์ชัน (ทดสอบว่าเปิดคลิปแบบไหนคนดูต่อมากกว่า)", open=False):
+                        gr.Markdown("คลิกแถวใดก็ได้ของคลิปที่ต้องการ แล้วกดปุ่ม → Claude จะเลือกประโยคเปิดแบบอื่นจากบทพูด "
+                                    "พร้อมป้ายฮุกใหม่ และเพิ่มเป็น **คลิปใหม่** ต่อจากคลิปเดิม (เนื้อหาส่วนที่เหลือเหมือนเดิม) "
+                                    "จากนั้นเรนเดอร์แล้วโพสต์คนละเวลา/คนละแพลตฟอร์มเพื่อเทียบผล")
+                        with gr.Row(equal_height=True):
+                            hook_n = gr.Slider(1, 3, value=2, step=1, label="จำนวนเวอร์ชันที่จะสร้าง", scale=2)
+                            hook_btn = gr.Button("✨ สร้างฮุกเวอร์ชันอื่นของคลิปที่เลือก", scale=3, variant="primary")
                     with gr.Accordion("พจนานุกรมคำเฉพาะ (คำที่ AI ฟังผิดบ่อย / ชื่อที่ต้องสะกดให้ถูก)", open=False):
                         gloss_terms = gr.Textbox(label="ชื่อหรือคำเฉพาะที่ต้องสะกดให้ถูก (คั่นด้วย ,)", lines=2,
                                                  placeholder="เช่น Dyson Supersonic, คอร์มัสเซิล, ธาราบำบัด")
@@ -813,6 +950,19 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
                    with gr.Tab("ป้าย CTA"):
                     cta_c, cta_tmpl = _label_tab("cta", " CTA", "ตำแหน่ง (% จากขอบล่าง)", "แสดงกี่วินาทีท้ายคลิป")
+
+                   with gr.Tab("ภาพแทรก"):
+                    gr.Markdown("ใช้กับแถวซับที่ใส่หมายเลขภาพไว้ในแท็บ ② · ปรับแล้วตัวอย่างทางขวาจะแสดงภาพแทรกภาพแรกของงาน")
+                    media_mode = gr.Radio(list(MEDIA_MODE_LABELS), value=_label(MEDIA_MODE_LABELS, CFG["media_mode"]),
+                                          label="รูปแบบ")
+                    media_fit = gr.Radio(list(MEDIA_FIT_LABELS), value=_label(MEDIA_FIT_LABELS, CFG["media_fit"]),
+                                         label="แบบเต็มจอ: การวางภาพ (อัตโนมัติ = ภาพแนวตั้งครอบเต็มจอ ภาพอื่นเห็นทั้งภาพ)")
+                    media_zoom = gr.Checkbox(value=CFG["media_zoom"], label="ค่อย ๆ ซูมเข้าหาภาพนิ่ง (แบบเต็มจอ)")
+                    with gr.Row():
+                        media_card_size = gr.Slider(40, 100, value=CFG["media_card_size"], step=2,
+                                                    label="แบบการ์ด: ความกว้าง (% ของจอ)")
+                        media_card_pos = gr.Slider(15, 85, value=CFG["media_card_pos"], step=1,
+                                                   label="แบบการ์ด: ตำแหน่งกึ่งกลาง (% จากขอบบน)")
 
                    with gr.Tab("เสียงเอฟเฟค"):
                     sfx_level = gr.Slider(0, 150, value=CFG["sfx_level"], step=5, label="ความดังเสียงเอฟเฟครวม (%)")
@@ -868,16 +1018,20 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     controls = {"font": font, "caption_size": size, "caption_syllables": syl, "caption_pos_pct": pos,
                 "font_color": color, "outline_color": outline, "outline_width": width, "highlight_color": hl,
                 "text_style": text_style, "bg_opacity": bg_opacity, "animation": animation, "keyword_fx": keyword_fx,
-                "active_word": active_word, "active_color": active_color, "caption_timing": caption_timing}
+                "active_word": active_word, "active_color": active_color, "caption_timing": caption_timing,
+                "media_mode": media_mode, "media_fit": media_fit, "media_zoom": media_zoom,
+                "media_card_pos": media_card_pos, "media_card_size": media_card_size}
     for _p, _c in (("hook", hook_c), ("cta", cta_c)):
         controls.update({f"{_p}_{_k}": _w for _k, _w in _c.items()})
     controls["sfx_level"] = sfx_level
     controls.update(sfx_dd)
     style_inputs = [controls[k] for k in STYLE_KEYS]
     pv = dict(fn=preview, inputs=[state, video, table, *style_inputs], outputs=preview_vid, show_progress="hidden")
+    pv_media = dict(pv, fn=lambda *a: preview(*a, with_media=True))
 
     # ---- ① analyze / open
-    LOAD_OUTS = [logbox, table, state, tabs, src_video, phrase_dd, sel_row, edit_info, context, proj_dd]
+    LOAD_OUTS = [logbox, table, state, tabs, src_video, phrase_dd, sel_row, edit_info, context, proj_dd,
+                 media_gal, media_dd]
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
                       show_progress_on=logbox).then(**pv)
     open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pv)
@@ -899,6 +1053,14 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                       js="(s, t, r, c) => [s, t, r, confirm('ลบคลิปนี้ออกจากงาน?')]")
     insert_btn.click(op_insert, [state, table, sel_row, phrase_dd, syl], [state, table, sel_row, edit_info])
     resplit_btn.click(resplit, [state, table, syl], [state, table]).then(**pv)
+    hook_btn.click(op_hooks, [state, table, sel_row, hook_n, syl], [state, table, sel_row, edit_info],
+                   show_progress_on=edit_info)
+    media_up.upload(media_upload, [state, table, media_up], [state, media_gal, media_dd, media_up])
+    media_gal.select(media_pick, state, media_dd, show_progress="hidden")
+    media_set_btn.click(media_assign, [state, table, sel_row, media_dd], [state, table, sel_row, edit_info])
+    media_clr_btn.click(media_clear, **EDIT_IO)
+    media_del_btn.click(media_delete, [state, table, media_dd, del_ok], [state, table, media_gal, media_dd],
+                        js="(s, t, n, c) => [s, t, n, n != null && confirm('ลบภาพแทรกนี้ออกจากงาน? แถวที่ใช้ภาพนี้จะกลับเป็นภาพคนพูด')]")
     demo.load(gloss_show, None, [gloss_terms, gloss_pairs])
     gloss_save_btn.click(gloss_save, [gloss_terms, gloss_pairs], gloss_msg)
     gloss_apply_btn.click(gloss_apply, [state, table, gloss_terms, gloss_pairs], [state, table, gloss_msg])
@@ -910,7 +1072,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                  [_c[_k] for _k in LABEL_KEYS]).then(**pv)
     for k, c in zip(STYLE_KEYS, style_inputs):
         if not k.startswith("sfx_") and k != "caption_timing":
-            (c.release if isinstance(c, gr.Slider) else c.input)(**pv)
+            (c.release if isinstance(c, gr.Slider) else c.input)(**(pv_media if k.startswith("media_") else pv))
     for _key, _lab, _grp in SFX_EVENTS:
         _play = (lambda g: (lambda choice: play_sfx(choice, g)))(_grp)
         sfx_btn[_key].click(_play, sfx_dd[_key], sfx_player, show_progress="hidden")
