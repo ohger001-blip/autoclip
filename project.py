@@ -96,7 +96,7 @@ def add_clip(proj, clip, after=None):
 
 
 def save(proj):
-    data = {k: v for k, v in proj.items() if k not in ("dir", "rows")}
+    data = {k: v for k, v in proj.items() if k not in ("dir", "rows", "undo")}
     src = proj.get("src") or ""
     if src and os.path.dirname(os.path.abspath(src)) == os.path.abspath(proj["dir"]):
         data["src"] = os.path.basename(src)  # relative, so the outputs folder can be moved
@@ -287,6 +287,123 @@ def insert_phrase(proj, ci, after_pi, phrase_id, syllables=6):
     text = " | ".join(smart_split(p["text"], syllables)) or p["text"]
     proj["clips"][ci]["phrases"].insert(after_pi + 1, {"id": phrase_id, "text": text})
     return _row_of(proj, ci, "sub", after_pi + 1)
+
+
+# ---------------------------------------------------------------- timeline edits (with undo)
+def _remember(proj, ci, entry, limit=30):
+    """Note how to take back the edit that is about to be made to clip `ci`."""
+    entry["uid"] = proj["clips"][ci].get("uid")
+    stack = proj.setdefault("undo", [])
+    stack.append(entry)
+    del stack[:-limit]
+
+
+def forget_undo(proj):
+    """After an edit made elsewhere the remembered steps may no longer fit: drop them."""
+    proj.pop("undo", None)
+
+
+def undo(proj):
+    """Take back the latest timeline edit. Returns the table row to select; ValueError if there is none."""
+    stack = proj.get("undo") or []
+    while stack:
+        u = stack.pop()
+        ci = next((i for i, c in enumerate(proj["clips"]) if c.get("uid") == u["uid"]), None)
+        if ci is None:
+            continue  # that clip is gone
+        phs = proj["clips"][ci]["phrases"]
+        if u["kind"] == "range":
+            if u["pi"] >= len(phs):
+                continue
+            ph = phs[u["pi"]]
+            if u["s"] is None or u["e"] is None:
+                ph.pop("s", None)
+                ph.pop("e", None)
+            else:
+                ph["s"], ph["e"] = u["s"], u["e"]
+            return _row_of(proj, ci, "sub", u["pi"])
+        proj["clips"][ci]["phrases"] = u["phrases"]
+        return _row_of(proj, ci, "sub", min(u.get("pi", 0), len(u["phrases"]) - 1))
+    raise ValueError("ไม่มีการแก้ไขบนไทม์ไลน์ให้ย้อนกลับ")
+
+
+def set_range(proj, ci, pi, s, e, src_dur=None):
+    """Move the cut points of one subtitle row (source seconds). Returns its table row."""
+    ph = proj["clips"][ci]["phrases"][pi]
+    s, e = max(0.0, round(float(s), 2)), round(float(e), 2)
+    if src_dur:
+        e = min(e, round(float(src_dur), 2))
+    if e - s < 0.2:
+        raise ValueError("ท่อนสั้นเกินไป (ต้องยาวอย่างน้อย 0.2 วินาที)")
+    if e - s > 60:
+        raise ValueError("ท่อนยาวเกิน 60 วินาที")
+    _remember(proj, ci, {"kind": "range", "pi": pi, "s": ph.get("s"), "e": ph.get("e")})
+    ph["s"], ph["e"] = s, e
+    return _row_of(proj, ci, "sub", pi)
+
+
+def split_text(text, words, s, e, t, syllables=6):
+    """Divide a subtitle text at the moment `t` (source seconds): what is spoken before it, and the rest.
+
+    The text is matched against the Whisper words of the range [s, e]; without usable word timing it is
+    divided in proportion to the time. Both halves keep at least one word when the text has two or more.
+    """
+    import timing
+    from render import _tokens, smart_split
+
+    flat = " ".join(part.strip() for part in str(text or "").split("|") if part.strip())
+    toks = [tk for tk in _tokens(flat) if not tk["space"]]
+    if len(toks) < 2:
+        return (flat, "") if t - s >= (e - s) / 2 else ("", flat)
+
+    def visible(upto):  # how many visible characters come before position `upto`
+        return sum(1 for ch in flat[:upto] if timing._keep(ch))
+
+    times, ratio = timing.char_times(words or [], flat, s, e)
+    if times and ratio >= 0.4:
+        starts = [times[min(visible(tk["a"]), len(times) - 1)] for tk in toks]
+    else:
+        n = max(visible(len(flat)), 1)
+        starts = [s + (e - s) * visible(tk["a"]) / n for tk in toks]
+    k = next((i for i, st in enumerate(starts) if st >= t - 0.03), len(toks))
+    cut = toks[min(max(k, 1), len(toks) - 1)]["a"]
+
+    def lines(x):
+        x = x.strip()
+        return " | ".join(smart_split(x, syllables)) or x
+
+    return lines(flat[:cut]), lines(flat[cut:])
+
+
+def split_phrase(proj, ci, pi, t, s, e, syllables=6):
+    """Cut one subtitle row in two at source time `t`; [s, e] is the row's range as it plays now.
+    Returns the table row of the second half."""
+    phs = proj["clips"][ci]["phrases"]
+    ph = phs[pi]
+    s, e, t = round(float(s), 2), round(float(e), 2), round(float(t), 2)
+    if not s + 0.25 <= t <= e - 0.25:
+        raise ValueError("เส้นแดงอยู่ใกล้ขอบท่อนเกินไป เลื่อนเข้ามาในท่อนอีกหน่อยแล้วตัดใหม่")
+    words = (by_id(proj).get(ph.get("id")) or {}).get("words") or []
+    a, b = split_text(ph.get("text", ""), words, s, e, t, syllables)
+    _remember(proj, ci, {"kind": "phrases", "pi": pi, "phrases": copy.deepcopy(phs)})
+    phs[pi:pi + 1] = [dict(ph, text=a, s=s, e=t), dict(ph, text=b, s=t, e=e)]
+    return _row_of(proj, ci, "sub", pi + 1)
+
+
+def timeline_move(proj, ci, pi, delta):
+    phs = proj["clips"][ci]["phrases"]
+    if not 0 <= pi + delta < len(phs):
+        return _row_of(proj, ci, "sub", pi)
+    _remember(proj, ci, {"kind": "phrases", "pi": pi, "phrases": copy.deepcopy(phs)})
+    return move_phrase(proj, ci, pi, delta)
+
+
+def timeline_delete(proj, ci, pi):
+    phs = proj["clips"][ci]["phrases"]
+    if len(phs) <= 1:
+        raise ValueError("คลิปต้องมีอย่างน้อย 1 ท่อน (ถ้าไม่เอาคลิปนี้ ให้กดลบคลิป)")
+    _remember(proj, ci, {"kind": "phrases", "pi": pi, "phrases": copy.deepcopy(phs)})
+    return delete_phrase(proj, ci, pi)
 
 
 def duplicate_clip(proj, ci, title_suffix=" (สำเนา)"):

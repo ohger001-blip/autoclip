@@ -27,10 +27,13 @@ import traceback  # noqa: E402
 
 import gradio as gr  # noqa: E402
 
+import json  # noqa: E402
+
 import glossary  # noqa: E402
 import phone  # noqa: E402
 import post_ui  # noqa: E402
 import project  # noqa: E402
+import timeline  # noqa: E402
 import sfx as sfxlib  # noqa: E402
 from config import FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, save_settings  # noqa: E402
 from highlight import propose_hooks, select_clips  # noqa: E402
@@ -326,10 +329,74 @@ def _begin_edit(state, table, sel_row, need_row=True):
     return rows[sel_row]
 
 
-def _end_edit(state, row):
+def _end_edit(state, row, keep_undo=False):
+    if not keep_undo:
+        project.forget_undo(state)
     project.save(state)
     value = _table_value(state)
     return state, value, row, _describe(state, row)
+
+
+# ---------------------------------------------------------------- timeline
+def timeline_view(state, table, sel_row, sent):
+    """What the timeline shows: the clip of the selected table row (the first clip when none is selected).
+    `sent` = the project whose waveform the browser already has, so the sound's shape travels only once."""
+    if not state or not state.get("clips"):
+        return json.dumps({"empty": NO_PROJECT}, ensure_ascii=False), ""
+    try:
+        project.commit(state, state.get("rows"), table, strict=False)
+    except Exception:
+        pass
+    rows = state.get("rows") or project.table(state)[1]
+    ci, kind, pi = rows[sel_row] if sel_row is not None and 0 <= sel_row < len(rows) else (0, None, None)
+    try:
+        data = timeline.view(state, min(ci, len(state["clips"]) - 1), CFG, pi if kind == "sub" else None,
+                             with_wave=sent != state["name"])
+    except Exception as e:
+        return json.dumps({"empty": f"แสดงไทม์ไลน์ไม่ได้: {str(e)[:160]}"}, ensure_ascii=False), sent
+    return json.dumps(data, ensure_ascii=False), state["name"]
+
+
+def timeline_op(state, table, sel_row, cmds, syl):
+    """Edits made on the timeline; timeline.js hands them over as a JSON list of small commands."""
+    if not state:
+        raise gr.Error(NO_PROJECT)
+    try:
+        todo = json.loads(cmds or "[]")
+    except ValueError:
+        todo = []
+    if not isinstance(todo, list) or not todo:
+        return state, gr.update(), sel_row, gr.update()
+    project.commit(state, state.get("rows"), table, strict=False)
+    row, changed = sel_row, False
+    try:
+        for c in todo:
+            op = c.get("op")
+            if op == "undo":
+                row, changed = project.undo(state), True
+                continue
+            ci, pi = int(c["ci"]), int(c["pi"])
+            if not (0 <= ci < len(state["clips"]) and 0 <= pi < len(state["clips"][ci]["phrases"])):
+                raise ValueError("ไทม์ไลน์ไม่ตรงกับตารางแล้ว คลิกแถวในตารางอีกครั้ง")
+            if op == "select":
+                row = project._row_of(state, ci, "sub", pi)
+            elif op == "trim":
+                row = project.set_range(state, ci, pi, c["s"], c["e"], timeline.source_duration(state))
+                changed = True
+            elif op == "split":
+                row = project.split_phrase(state, ci, pi, c["t"], c["s"], c["e"], int(syl))
+                changed = True
+            elif op == "move":
+                row = project.timeline_move(state, ci, pi, int(c.get("delta", 0)))
+                changed = True
+            elif op == "delete":
+                row = project.timeline_delete(state, ci, pi)
+                changed = True
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        gr.Warning(str(e) or "คำสั่งจากไทม์ไลน์ไม่ถูกต้อง")
+    if not changed:
+        return state, gr.update(), row, _describe(state, row)
+    return _end_edit(state, row, keep_undo=True)
 
 
 def op_move(state, table, sel_row, delta):
@@ -797,15 +864,36 @@ SYNC_JS = """
 </script>
 """
 
+with open(os.path.join(APP_DIR, "timeline.js"), encoding="utf-8") as _f:
+    HEAD = SYNC_JS + "<script>\n" + _f.read() + "\n</script>"
+
 CSS = """
+/* Gradio hides overflow on its outer box, which stops "sticky" panels from following the window. */
+.gradio-container { overflow-x: clip !important; overflow-y: visible !important; }
 #pv-col { position: sticky; top: 8px; align-self: flex-start; }
 #pv-col video { max-height: 78vh; }
 #src-col { position: sticky; top: 8px; align-self: flex-start; }
-#src-col video { max-height: 70vh; }
+#src-video { height: max(280px, calc(100vh - 370px)) !important; }   /* video + docked timeline fit the window */
+#sub-table .virtual-table-viewport { max-height: max(200px, calc(100vh - 560px)) !important; }
 #sub-table .ac-playing [role="gridcell"], #sub-table tr.ac-playing td { background: rgba(245, 158, 11, .30) !important; }
 #sub-table [role="gridcell"][data-col="2"] { cursor: pointer; }
 .compact .form { gap: 6px; }
 .toolbar button { min-width: 0 !important; }
+#tl-dock { position: sticky; bottom: 0; z-index: 30; background: var(--body-background-fill, #fff);
+  padding: 8px 0 4px; box-shadow: 0 -8px 14px -10px rgba(0, 0, 0, .45); }
+#ac-tl { padding: 0 !important; border: 0 !important; }
+#ac-tl .tl-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 2px 0 6px; }
+#ac-tl .tl-bar button { padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border-color-primary, #d1d5db);
+  background: var(--button-secondary-background-fill, #f3f4f6); color: var(--button-secondary-text-color, #111);
+  font-size: 13px; line-height: 1.3; cursor: pointer; }
+#ac-tl .tl-bar button:hover { filter: brightness(.95); }
+#ac-tl .tl-bar button.pri { background: #f59e0b; border-color: #f59e0b; color: #111; font-weight: 600; }
+#ac-tl .tl-bar button:disabled { opacity: .4; cursor: default; }
+#ac-tl .tl-gap { flex: 1; }
+#tl-scroll { overflow-x: auto; overflow-y: hidden; border-radius: 8px; background: #15171c; }
+#tl-canvas { display: block; }
+#tl-info { font-size: 13px; opacity: .85; margin-top: 4px; min-height: 18px; }
+.ac-hidden { display: none !important; }
 """
 
 with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as demo:
@@ -852,21 +940,14 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     logbox = gr.Textbox(label="สถานะ", lines=16, max_lines=24, autoscroll=True)
 
         # ---------------- ② edit subtitles
-        with gr.Tab("② แก้ซับ", id="edit"):
+        with gr.Tab("② แก้ซับ", id="edit") as edit_tab:
             with gr.Row(equal_height=False):
-                with gr.Column(scale=2, elem_id="src-col"):
-                    src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=620,
+                with gr.Column(scale=2, elem_id="src-col", min_width=260):
+                    src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=430,
                                          buttons=[])
-                    gr.Markdown("แถวที่กำลังพูดจะไฮไลท์สีส้ม · คลิกช่อง **เวลา** ครั้งเดียวเพื่อกระโดดไปท่อนนั้น")
-                with gr.Column(scale=3):
-                    gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · ดับเบิลคลิกช่อง "
-                                "**เวลา** เพื่อขยับจุดตัดเข้า–ออก (เช่น `1:45.0–1:49.5`) · ทุกการแก้ไขถูกบันทึกอัตโนมัติ\n\n"
-                                "**แบ่งวรรคซับ:** เครื่องหมาย `|` คือจุดขึ้นบรรทัดใหม่บนจอ ย้าย เพิ่ม หรือลบ `|` "
-                                "ได้เองตามจังหวะพูด เช่น `ปวดหลังบ่อย | ทรงตัวไม่ดี` (ใช้กับแถวฮุกและ CTA ได้ด้วย)")
-                    with gr.Row(equal_height=True):
-                        syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, scale=3,
-                                        label="พยางค์ต่อบรรทัด (ประมาณ — ใช้ตอนแบ่งวรรคอัตโนมัติ)")
-                        resplit_btn = gr.Button("แบ่งวรรคใหม่ทั้งหมด", scale=1)
+                with gr.Column(scale=5):
+                    gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · `|` คือจุดขึ้นบรรทัดใหม่บนจอ · "
+                                "คลิกช่อง **เวลา** เพื่อกระโดดไปท่อนนั้น (แถวที่กำลังพูดเป็นสีส้ม) · บันทึกอัตโนมัติ")
                     edit_info = gr.Markdown(_describe(None, None))
                     with gr.Row(elem_classes="toolbar"):
                         up_btn = gr.Button("⬆ เลื่อนท่อนขึ้น", size="sm")
@@ -874,47 +955,62 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                         delrow_btn = gr.Button("✕ ลบท่อน", size="sm")
                         dup_btn = gr.Button("⧉ ทำสำเนาคลิป", size="sm")
                         delclip_btn = gr.Button("✕ ลบคลิป", size="sm", variant="stop")
-                    with gr.Row(equal_height=True):
-                        phrase_dd = gr.Dropdown([], value=None, scale=4, filterable=True,
-                                                label="เพิ่มท่อนจากบทพูด (พิมพ์ค้นหาได้) — แทรกต่อจากแถวที่เลือก")
-                        insert_btn = gr.Button("＋ แทรกท่อน", scale=1)
                     table = gr.Dataframe(headers=HEADERS, datatype=["str"] * NCOL, interactive=True,
                                          wrap=True, static_columns=[0, 1], elem_id="sub-table",
                                          column_widths=["16%", "12%", "14%", "50%", "8%"], show_label=False,
-                                         max_height=600)
-                    with gr.Accordion("ภาพ / วิดีโอสินค้าแทรกในคลิป (B-roll)", open=False):
-                        gr.Markdown("อัปโหลดภาพหรือวิดีโอสินค้า แต่ละไฟล์จะได้หมายเลข → คลิกแถวซับในตาราง แล้วกด "
-                                    "**ใส่ภาพนี้ที่แถวที่เลือก** (หรือพิมพ์หมายเลขในช่อง **ภาพ** ของแถวนั้นเอง) · "
-                                    "แถวติดกันที่ใช้หมายเลขเดียวกันจะแสดงภาพต่อเนื่องกัน · เสียงพูดและซับยังอยู่ครบ · "
-                                    "รูปแบบการแสดง (เต็มจอ / การ์ดลอย) ปรับที่แท็บ ③ → ภาพแทรก")
-                        media_up = gr.File(label="เพิ่มภาพ / วิดีโอ (เลือกได้หลายไฟล์)", file_count="multiple",
-                                           file_types=["image", "video", ".heic", ".heif"], height=110)
-                        media_gal = gr.Gallery(label="ภาพแทรกของงานนี้ (ตัวเลข = หมายเลขที่ใช้ในตาราง)", columns=6,
-                                               height=210, object_fit="contain", allow_preview=False,
-                                               fit_columns=False, interactive=False, elem_id="media-gal")
-                        with gr.Row(equal_height=True, elem_classes="toolbar"):
-                            media_dd = gr.Dropdown([], value=None, label="ภาพหมายเลข", scale=3)
-                            media_set_btn = gr.Button("ใส่ภาพนี้ที่แถวที่เลือก", scale=3, variant="primary")
-                            media_clr_btn = gr.Button("เอาภาพออกจากแถว", scale=2)
-                            media_del_btn = gr.Button("ลบภาพนี้", scale=2, variant="stop")
-                    with gr.Accordion("ฮุกหลายเวอร์ชัน (ทดสอบว่าเปิดคลิปแบบไหนคนดูต่อมากกว่า)", open=False):
-                        gr.Markdown("คลิกแถวใดก็ได้ของคลิปที่ต้องการ แล้วกดปุ่ม → Claude จะเลือกประโยคเปิดแบบอื่นจากบทพูด "
-                                    "พร้อมป้ายฮุกใหม่ และเพิ่มเป็น **คลิปใหม่** ต่อจากคลิปเดิม (เนื้อหาส่วนที่เหลือเหมือนเดิม) "
-                                    "จากนั้นเรนเดอร์แล้วโพสต์คนละเวลา/คนละแพลตฟอร์มเพื่อเทียบผล")
-                        with gr.Row(equal_height=True):
-                            hook_n = gr.Slider(1, 3, value=2, step=1, label="จำนวนเวอร์ชันที่จะสร้าง", scale=2)
-                            hook_btn = gr.Button("✨ สร้างฮุกเวอร์ชันอื่นของคลิปที่เลือก", scale=3, variant="primary")
-                    with gr.Accordion("พจนานุกรมคำเฉพาะ (คำที่ AI ฟังผิดบ่อย / ชื่อที่ต้องสะกดให้ถูก)", open=False):
-                        gloss_terms = gr.Textbox(label="ชื่อหรือคำเฉพาะที่ต้องสะกดให้ถูก (คั่นด้วย ,)", lines=2,
-                                                 placeholder="เช่น Dyson Supersonic, คอร์มัสเซิล, ธาราบำบัด")
-                        gloss_pairs = gr.Dataframe(headers=["AI เขียนผิดเป็น", "คำที่ถูก"], datatype=["str", "str"],
-                                                   row_count=4, column_count=2,
-                                                   interactive=True, show_label=False)
-                        with gr.Row():
-                            gloss_save_btn = gr.Button("บันทึกพจนานุกรม", size="sm")
-                            gloss_apply_btn = gr.Button("บันทึก และแก้คำในงานนี้เลย", size="sm", variant="primary")
-                        gloss_msg = gr.Markdown("พจนานุกรมใช้กับทุกงาน: ช่วยตอนถอดเสียง สั่ง Claude ให้สะกดตาม "
-                                                "และแทนคำผิดในซับให้อัตโนมัติ")
+                                         max_height=360)
+            with gr.Column(elem_id="tl-dock"):  # stays at the bottom of the window, like an editor's timeline
+                gr.HTML(timeline.HTML, elem_id="ac-tl")
+            tl_data = gr.Textbox(visible=False)
+            tl_cmd = gr.Textbox(visible=False)
+            tl_sent = gr.State("")
+            tl_go = gr.Button("timeline", elem_id="tl-go", elem_classes="ac-hidden")
+            gr.Markdown("**ไทม์ไลน์:** ลากขอบแท่งเพื่อขยับจุดตัด (ภาพต้นฉบับจะเลื่อนตามให้เห็นจุดตัด) · คลิกเพื่อย้ายเส้นแดง · "
+                        "กด ＋ เพื่อซูมเข้าแล้วขยับได้ละเอียดขึ้น · เส้นประในแท่งคือจุดที่คำอุทาน (เอ่อ อ่า) ถูกตัดออกให้แล้ว · "
+                        "ไทม์ไลน์แก้เฉพาะเวลาและลำดับ ถ้าคำพูดในท่อนเปลี่ยน ให้แก้ข้อความในตารางให้ตรง")
+            with gr.Accordion("เพิ่มท่อนจากบทพูดเข้าคลิป", open=False):
+                with gr.Row(equal_height=True):
+                    phrase_dd = gr.Dropdown([], value=None, scale=4, filterable=True,
+                                            label="เลือกท่อน (พิมพ์ค้นหาได้) — จะแทรกต่อจากแถวที่เลือกในตาราง")
+                    insert_btn = gr.Button("＋ แทรกท่อน", scale=1)
+            with gr.Accordion("แบ่งวรรคซับอัตโนมัติ", open=False):
+                with gr.Row(equal_height=True):
+                    syl = gr.Slider(1, 15, value=CFG["caption_syllables"], step=1, scale=3,
+                                    label="พยางค์ต่อบรรทัด (ประมาณ — ใช้ตอนแบ่งวรรคอัตโนมัติ)")
+                    resplit_btn = gr.Button("แบ่งวรรคใหม่ทั้งหมด (เขียนทับ | ที่แก้เอง)", scale=1)
+            with gr.Accordion("ภาพ / วิดีโอสินค้าแทรกในคลิป (B-roll)", open=False):
+                gr.Markdown("อัปโหลดภาพหรือวิดีโอสินค้า แต่ละไฟล์จะได้หมายเลข → คลิกแถวซับในตาราง แล้วกด "
+                            "**ใส่ภาพนี้ที่แถวที่เลือก** (หรือพิมพ์หมายเลขในช่อง **ภาพ** ของแถวนั้นเอง) · "
+                            "แถวติดกันที่ใช้หมายเลขเดียวกันจะแสดงภาพต่อเนื่องกัน · เสียงพูดและซับยังอยู่ครบ · "
+                            "รูปแบบการแสดง (เต็มจอ / การ์ดลอย) ปรับที่แท็บ ③ → ภาพแทรก")
+                media_up = gr.File(label="เพิ่มภาพ / วิดีโอ (เลือกได้หลายไฟล์)", file_count="multiple",
+                                   file_types=["image", "video", ".heic", ".heif"], height=110)
+                media_gal = gr.Gallery(label="ภาพแทรกของงานนี้ (ตัวเลข = หมายเลขที่ใช้ในตาราง)", columns=6,
+                                       height=210, object_fit="contain", allow_preview=False,
+                                       fit_columns=False, interactive=False, elem_id="media-gal")
+                with gr.Row(equal_height=True, elem_classes="toolbar"):
+                    media_dd = gr.Dropdown([], value=None, label="ภาพหมายเลข", scale=3)
+                    media_set_btn = gr.Button("ใส่ภาพนี้ที่แถวที่เลือก", scale=3, variant="primary")
+                    media_clr_btn = gr.Button("เอาภาพออกจากแถว", scale=2)
+                    media_del_btn = gr.Button("ลบภาพนี้", scale=2, variant="stop")
+            with gr.Accordion("ฮุกหลายเวอร์ชัน (ทดสอบว่าเปิดคลิปแบบไหนคนดูต่อมากกว่า)", open=False):
+                gr.Markdown("คลิกแถวใดก็ได้ของคลิปที่ต้องการ แล้วกดปุ่ม → Claude จะเลือกประโยคเปิดแบบอื่นจากบทพูด "
+                            "พร้อมป้ายฮุกใหม่ และเพิ่มเป็น **คลิปใหม่** ต่อจากคลิปเดิม (เนื้อหาส่วนที่เหลือเหมือนเดิม) "
+                            "จากนั้นเรนเดอร์แล้วโพสต์คนละเวลา/คนละแพลตฟอร์มเพื่อเทียบผล")
+                with gr.Row(equal_height=True):
+                    hook_n = gr.Slider(1, 3, value=2, step=1, label="จำนวนเวอร์ชันที่จะสร้าง", scale=2)
+                    hook_btn = gr.Button("✨ สร้างฮุกเวอร์ชันอื่นของคลิปที่เลือก", scale=3, variant="primary")
+            with gr.Accordion("พจนานุกรมคำเฉพาะ (คำที่ AI ฟังผิดบ่อย / ชื่อที่ต้องสะกดให้ถูก)", open=False):
+                gloss_terms = gr.Textbox(label="ชื่อหรือคำเฉพาะที่ต้องสะกดให้ถูก (คั่นด้วย ,)", lines=2,
+                                         placeholder="เช่น Dyson Supersonic, คอร์มัสเซิล, ธาราบำบัด")
+                gloss_pairs = gr.Dataframe(headers=["AI เขียนผิดเป็น", "คำที่ถูก"], datatype=["str", "str"],
+                                           row_count=4, column_count=2,
+                                           interactive=True, show_label=False)
+                with gr.Row():
+                    gloss_save_btn = gr.Button("บันทึกพจนานุกรม", size="sm")
+                    gloss_apply_btn = gr.Button("บันทึก และแก้คำในงานนี้เลย", size="sm", variant="primary")
+                gloss_msg = gr.Markdown("พจนานุกรมใช้กับทุกงาน: ช่วยตอนถอดเสียง สั่ง Claude ให้สะกดตาม "
+                                        "และแทนคำผิดในซับให้อัตโนมัติ")
 
         # ---------------- ③ style
         with gr.Tab("③ สไตล์ซับ", id="style"):
@@ -1037,9 +1133,12 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     # ---- ① analyze / open
     LOAD_OUTS = [logbox, table, state, tabs, src_video, phrase_dd, sel_row, edit_info, context, proj_dd,
                  media_gal, media_dd]
+    tl_sync = dict(fn=timeline_view, inputs=[state, table, sel_row, tl_sent], outputs=[tl_data, tl_sent],
+                   show_progress="hidden")
+    tl_push = dict(fn=None, inputs=[tl_data], outputs=None, js="(d) => { if (window.acTL) window.acTL.load(d); }")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
-                      show_progress_on=logbox).then(**pv)
-    open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pv)
+                      show_progress_on=logbox).then(**pv).then(**tl_sync).then(**tl_push)
+    open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pv).then(**tl_sync).then(**tl_push)
     del_btn.click(delete_project_ui, [proj_dd, del_ok, state], [proj_dd, state, table, logbox],
                   js="(d, c, s) => [d, !!d && confirm('ลบงานนี้ถาวร รวมวิดีโอและคลิปที่เรนเดอร์ไว้ในงานนี้?'), s]")
     demo.load(refresh_projects, None, proj_dd)
@@ -1055,8 +1154,13 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
     # ---- ② edit
     EDIT_IO = dict(inputs=[state, table, sel_row], outputs=[state, table, sel_row, edit_info])
-    table.select(on_select, state, [sel_row, edit_info], show_progress="hidden")
+    table.select(on_select, state, [sel_row, edit_info], show_progress="hidden").then(**tl_sync).then(**tl_push)
     table.input(autosave, [state, table], state, show_progress="hidden")
+    table.change(**tl_sync).then(**tl_push)            # any edit redraws the timeline
+    edit_tab.select(**tl_sync).then(**tl_push)
+    tl_go.click(timeline_op, [state, table, sel_row, tl_cmd, syl], [state, table, sel_row, edit_info],
+                js="(s, t, r, c, y) => [s, t, r, window.acTL ? window.acTL.takeCmd() : '[]', y]",
+                trigger_mode="multiple", show_progress="hidden")
     up_btn.click(lambda s, t, r: op_move(s, t, r, -1), **EDIT_IO)
     down_btn.click(lambda s, t, r: op_move(s, t, r, 1), **EDIT_IO)
     delrow_btn.click(op_delete, **EDIT_IO)
@@ -1127,5 +1231,5 @@ def _clean_uploads(max_age_h=36):
 if __name__ == "__main__":
     _clean_uploads()
     phone.autostart()
-    demo.queue().launch(inbrowser=not RESTARTED, server_port=7860, css=CSS, head=SYNC_JS,
+    demo.queue().launch(inbrowser=not RESTARTED, server_port=7860, css=CSS, head=HEAD,
                         allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])

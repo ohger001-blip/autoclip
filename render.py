@@ -42,7 +42,11 @@ def plan_clip(clip, by_id, cfg):
         else:
             start, end = max(0.0, p["s"] - 0.05), p["e"] + 0.10
         words = p["words"] if p else []
-        contiguous = p is not None and prev_id is not None and ph["id"] == prev_id + 1
+        # "contiguous" = the speech simply goes on: the next transcript phrase, or the second half of a row that
+        # was split on the timeline. No change of framing and no cut sound there.
+        contiguous = p is not None and prev_id is not None and (
+            ph["id"] == prev_id + 1
+            or (ph["id"] == prev_id and prev_src_end is not None and abs(start - prev_src_end) < 0.06))
         if contiguous and prev_src_end is not None:
             start = max(start, prev_src_end)
         # cut out filler words
