@@ -256,18 +256,22 @@ def tt_disconnect(targets):
 
 # ---------------------------------------------------------------- phone
 def phone_view():
-    """(panel html, show 'on' button, show 'off' button)"""
+    """(panel html, show 'on' button, show 'off' button, show 'new link' button)"""
     if not phone.running():
         return ('<div style="opacity:.75">ยังไม่ได้เปิด — กดปุ่มด้านล่าง แล้วสแกน QR ด้วยมือถือ</div>',
-                gr.update(visible=True), gr.update(visible=False))
+                gr.update(visible=True), gr.update(visible=False), gr.update(visible=False))
     u = html.escape(phone.url())
     qr = phone.qr_data_uri(phone.url())
     img = (f'<img src="{qr}" alt="QR" style="width:190px;height:190px;border-radius:8px;background:#fff">' if qr
            else '<div style="max-width:190px;opacity:.75">สร้าง QR ไม่ได้ ให้พิมพ์ที่อยู่ทางขวาในเบราว์เซอร์ของมือถือแทน</div>')
+    away = html.escape(phone.away_url())
+    extra = (f'<div style="margin-top:10px">นอกบ้าน (มือถือเปิด Tailscale อยู่):<br>'
+             f'<a href="{away}" target="_blank" style="word-break:break-all;font-weight:600">{away}</a></div>'
+             if away else "")
     return (f'<div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">{img}'
-            f'<div style="flex:1;min-width:180px">เปิดอยู่ · สแกน QR หรือเปิดที่อยู่นี้บนมือถือ<br>'
-            f'<a href="{u}" target="_blank" style="word-break:break-all;font-weight:600">{u}</a></div></div>',
-            gr.update(visible=False), gr.update(visible=True))
+            f'<div style="flex:1;min-width:180px">เปิดอยู่ · สแกน QR หรือเปิดที่อยู่นี้บนมือถือ (Wi-Fi เดียวกับคอม)<br>'
+            f'<a href="{u}" target="_blank" style="word-break:break-all;font-weight:600">{u}</a>{extra}</div></div>',
+            gr.update(visible=False), gr.update(visible=True), gr.update(visible=True))
 
 
 def phone_on():
@@ -280,6 +284,13 @@ def phone_on():
 
 def phone_off():
     phone.stop()
+    return phone_view()
+
+
+def phone_new_link(confirmed):
+    if confirmed and phone.running():
+        phone.new_key()
+        gr.Info("เปลี่ยนลิงก์แล้ว ลิงก์และบุ๊กมาร์กเดิมใช้ไม่ได้อีก ให้สแกน QR ใหม่")
     return phone_view()
 
 
@@ -300,7 +311,7 @@ def build(state):
                                      static_columns=[0], column_widths=["16%", "24%", "38%", "22%"],
                                      show_label=False, max_height=380, elem_id="post-table")
                 targets = gr.CheckboxGroup([(v, k) for k, v in posting.PLATFORMS.items()], value=[],
-                                           label="โพสต์ไปที่ (Shopee ใช้ \"ส่งเข้ามือถือ\" ทางขวา)")
+                                           label="โพสต์ไปที่ (Shopee ใช้ \"หน้ามือถือ\" ทางขวา)")
                 with gr.Row(equal_height=True):
                     when = gr.Radio([NOW, LATER], value=NOW, label="เวลาโพสต์", scale=2, min_width=200)
                     start = gr.DateTime(value=_default_start(), type="timestamp", label="คลิปแรกขึ้นเมื่อ",
@@ -316,11 +327,13 @@ def build(state):
                 with gr.Accordion("ประวัติการโพสต์ของงานนี้", open=True):
                     history = gr.Markdown("")
             with gr.Column(scale=2):
-                with gr.Accordion("📱 ส่งเข้ามือถือ — Shopee Video / TikTok ที่โพสต์เองในแอป", open=True):
+                with gr.Accordion("📱 หน้ามือถือ — ส่งวิดีโอมาให้คอมตัด และดาวน์โหลดคลิปกลับไปโพสต์", open=True):
                     phone_box = gr.HTML("")
                     with gr.Row():
                         phone_on_btn = gr.Button("เปิดหน้าสำหรับมือถือ", size="sm", variant="primary")
                         phone_off_btn = gr.Button("ปิดหน้ามือถือ", size="sm", visible=False)
+                        phone_key_btn = gr.Button("เปลี่ยนลิงก์ใหม่", size="sm", visible=False)
+                    phone_ok = gr.Checkbox(visible=False)
                     gr.Markdown(post_guides.PHONE)
                 with gr.Accordion("บัญชีที่เชื่อมต่อ (ตั้งค่าครั้งเดียว)", open=True):
                     gr.Markdown("รหัสและโทเคนทั้งหมดเก็บในไฟล์ `accounts.json` บนเครื่องนี้เท่านั้น "
@@ -387,9 +400,11 @@ def build(state):
     tt_btn.click(tt_connect, [tt_key, tt_secret, targets], [tt_status, tt_secret, targets])
     tt_off.click(tt_disconnect, targets, [tt_status, targets])
 
-    phone_outs = [phone_box, phone_on_btn, phone_off_btn]
+    phone_outs = [phone_box, phone_on_btn, phone_off_btn, phone_key_btn]
     phone_on_btn.click(phone_on, None, phone_outs)
     phone_off_btn.click(phone_off, None, phone_outs)
+    phone_key_btn.click(phone_new_link, phone_ok, phone_outs,
+                        js="() => [confirm('เปลี่ยนลิงก์ใหม่? ลิงก์และบุ๊กมาร์กเดิมบนมือถือจะใช้ไม่ได้ ต้องสแกน QR ใหม่')]")
 
     def on_load():
         yt, fb, tt = accounts.get("youtube"), accounts.get("facebook"), accounts.get("tiktok")

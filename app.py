@@ -20,8 +20,6 @@ if __name__ == "__main__":
 # uploads land next to the app (same drive as outputs/), so a project can keep its video without a second copy
 os.environ.setdefault("GRADIO_TEMP_DIR", os.path.join(APP_DIR, "cache", "uploads"))
 
-import hashlib  # noqa: E402
-import json  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
 import time  # noqa: E402
@@ -36,6 +34,7 @@ import project  # noqa: E402
 import sfx as sfxlib  # noqa: E402
 from config import FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, save_settings  # noqa: E402
 from highlight import propose_hooks, select_clips  # noqa: E402
+from pipeline import sig as _sig  # noqa: E402
 from render import preview_clip, render_clip, smart_split  # noqa: E402
 from sfx import ensure_sfx  # noqa: E402
 from transcribe import build_phrases, transcribe  # noqa: E402
@@ -286,6 +285,15 @@ def delete_project_ui(folder, confirmed, state):
 
 def refresh_projects():
     return gr.update(choices=project.list_projects())
+
+
+def use_inbox(path):
+    """Put a video that was sent from a phone into the upload box of tab ①."""
+    if not path:
+        raise gr.Error("เลือกไฟล์ในรายการก่อน")
+    if path not in [p for _, p in phone.inbox()]:
+        raise gr.Error("ไม่พบไฟล์นี้แล้ว กดรีเฟรชรายการ")
+    return path
 
 
 # ---------------------------------------------------------------- ② edit
@@ -542,16 +550,6 @@ def preview(state, video, table, *style_vals, with_media=False):
 
 
 # ---------------------------------------------------------------- ④ render
-def _sig(clip, style):
-    """Fingerprint of what a clip would render to - tells whether its rendered file is still current."""
-    core = {k: clip.get(k) for k in ("hook_text", "keywords", "cta_text", "phrases")}
-    uses_media = any(ph.get("media") for ph in clip.get("phrases", []))
-    look = {k: style.get(k) for k in STYLE_KEYS
-            if not k.startswith("sfx_") and (uses_media or not k.startswith("media_"))}
-    raw = json.dumps([core, look], ensure_ascii=False, sort_keys=True)
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
-
-
 def _clip_duration(proj, clip):
     ids = project.by_id(proj)
     return sum(max(0.0, e - s) for s, e in (project.phrase_range(ph, ids) for ph in clip["phrases"]))
@@ -843,6 +841,13 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                             open_btn = gr.Button("เปิดงานนี้", size="sm")
                             del_btn = gr.Button("ลบงานนี้", size="sm", variant="stop")
                     del_ok = gr.Checkbox(visible=False)
+                    with gr.Accordion("วิดีโอที่ส่งมาจากมือถือ", open=False):
+                        gr.Markdown("ไฟล์ที่ส่งจากหน้ามือถือแบบ **ไม่ติ๊ก** \"ตัดและเรนเดอร์ให้เสร็จเอง\" จะมารออยู่ที่นี่ 36 ชั่วโมง "
+                                    "(งานที่ให้ทำเองจนเสร็จ จะไปอยู่ใน \"เปิดงานเดิม\" ด้านบนเลย) · เปิดหน้ามือถือได้ที่แท็บ ⑤")
+                        inbox_dd = gr.Dropdown(phone.inbox(), value=None, label="ไฟล์ที่รออยู่")
+                        with gr.Row():
+                            inbox_use = gr.Button("ใช้ไฟล์นี้", size="sm", variant="primary")
+                            inbox_refresh = gr.Button("รีเฟรชรายการ", size="sm")
                 with gr.Column(scale=3):
                     logbox = gr.Textbox(label="สถานะ", lines=16, max_lines=24, autoscroll=True)
 
@@ -1038,6 +1043,13 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     del_btn.click(delete_project_ui, [proj_dd, del_ok, state], [proj_dd, state, table, logbox],
                   js="(d, c, s) => [d, !!d && confirm('ลบงานนี้ถาวร รวมวิดีโอและคลิปที่เรนเดอร์ไว้ในงานนี้?'), s]")
     demo.load(refresh_projects, None, proj_dd)
+    proj_dd.focus(refresh_projects, None, proj_dd, show_progress="hidden")  # picks up work sent in from a phone
+    inbox_list = dict(fn=lambda: gr.update(choices=phone.inbox()), inputs=None, outputs=inbox_dd,
+                      show_progress="hidden")
+    demo.load(**inbox_list)
+    inbox_refresh.click(**inbox_list)
+    inbox_dd.focus(**inbox_list)
+    inbox_use.click(use_inbox, inbox_dd, video)
     video.change(lambda v, st: gr.update() if st else _path(v), [video, state], src_video, show_progress="hidden")
     video.change(**pv)
 

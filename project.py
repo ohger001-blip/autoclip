@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+import unicodedata
 
 from config import APP_DIR
 
@@ -27,7 +28,11 @@ def mmss(x):
 
 
 def safe_name(name):
-    return re.sub(r"[^\w\-]+", "_", name)[:40].strip("_") or "video"
+    """File-system friendly version of a name: letters, digits, '-' and '_' stay - and so do combining marks,
+    without which Thai words fall apart (the vowels and tone marks above and below the consonants)."""
+    kept = "".join(ch if (ch.isalnum() or ch in "-_" or unicodedata.category(ch).startswith("M")) else "_"
+                   for ch in unicodedata.normalize("NFC", str(name)))
+    return re.sub(r"_+", "_", kept)[:40].strip("_") or "video"
 
 
 _TIME_RE = re.compile(r"^\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s*[–\-~]\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s*$")
