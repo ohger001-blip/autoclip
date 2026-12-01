@@ -28,6 +28,7 @@ DEFAULTS = {
     "keyword_fx": "color_pop",   # none | color | color_big | color_pop
     "active_word": False,        # highlight the word being spoken
     "active_color": "#3DFF6E",
+    "caption_timing": "word",    # word = follow the spoken words (Whisper timestamps) | even = by syllable count
     # Hook label (top, first seconds) and CTA label (end). Same options as the subtitles.
     # *_font "" = same font as the subtitles; *_style: outline | box | glow | shadow
     "hook_enabled": True, "hook_font": "", "hook_size": 74, "hook_anim": "fade", "hook_style": "box",
@@ -84,7 +85,7 @@ LABEL_KEYS = ["enabled", "font", "size", "anim", "style", "text_color", "box_col
 
 STYLE_KEYS = (["font", "caption_size", "caption_syllables", "caption_pos_pct", "font_color", "outline_color",
                "outline_width", "highlight_color", "text_style", "bg_opacity", "animation", "keyword_fx",
-               "active_word", "active_color"]
+               "active_word", "active_color", "caption_timing"]
               + [f"{p}_{k}" for p in ("hook", "cta") for k in LABEL_KEYS]
               + ["sfx_level", "sfx_open", "sfx_cut", "sfx_keyword", "sfx_price", "sfx_cta", "sfx_typing"])
 

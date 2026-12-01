@@ -9,13 +9,23 @@ import tempfile
 
 from pythainlp.tokenize import syllable_tokenize, word_tokenize
 
+import timing
+
 _ENCODER = None
 _BOX4 = None
 
 
 # ---------------------------------------------------------------- planning
 def plan_clip(clip, by_id, cfg):
-    """Return pieces [{src_s, src_e, zoom, out_s, out_e, pi}] and per-phrase output spans."""
+    """Cut list of one clip.
+
+    Returns (pieces, spans, total):
+      pieces: [{src_s, src_e, zoom, out_s, out_e, pi}] - the source segments in play order;
+      spans:  one per phrase - where it sits on the clip timeline, its text, and what the subtitle timing
+              needs: "segs" [(src_s, src_e, out_s)], "words" (Whisper words in range) and "src" (source range).
+    A phrase normally points at a transcript phrase ("id"); with "s"/"e" it uses that exact source range
+    instead (the user moved the cut points), and with no usable id it is a free range typed by the user.
+    """
     fillers = set(cfg["fillers"])
     keywords = [k for k in clip.get("keywords", []) if k]
     pieces, spans = [], []
@@ -23,16 +33,20 @@ def plan_clip(clip, by_id, cfg):
     prev_src_end, prev_id = None, None
     alt = False
     for pi, ph in enumerate(clip["phrases"]):
-        p = by_id[ph["id"]]
-        if "s" in ph and "e" in ph:  # time range edited by the user: use it exactly
+        p = by_id.get(ph.get("id")) if ph.get("id") is not None else None
+        custom = "s" in ph and "e" in ph
+        if p is None and not custom:
+            continue
+        if custom:  # time range edited by the user: use it exactly
             start, end = max(0.0, float(ph["s"])), float(ph["e"])
         else:
             start, end = max(0.0, p["s"] - 0.05), p["e"] + 0.10
-        contiguous = prev_id is not None and ph["id"] == prev_id + 1
+        words = p["words"] if p else []
+        contiguous = p is not None and prev_id is not None and ph["id"] == prev_id + 1
         if contiguous and prev_src_end is not None:
             start = max(start, prev_src_end)
         # cut out filler words
-        holes = [(w["s"], w["e"]) for w in p["words"]
+        holes = [(w["s"], w["e"]) for w in words
                  if w["t"].strip() in fillers and w["e"] - w["s"] >= 0.12 and w["s"] >= start and w["e"] <= end]
         segs, cur = [], start
         for hs, he in holes:
@@ -53,11 +67,16 @@ def plan_clip(clip, by_id, cfg):
             zoom = cfg["zoom_alt"] if alt else 1.0
 
         span_s = t
+        mapping = []
         for s, e in segs:
             pieces.append({"src_s": s, "src_e": e, "zoom": zoom, "out_s": t, "out_e": t + (e - s), "pi": pi})
+            mapping.append((s, e, t))
             t += e - s
-        spans.append({"pi": pi, "out_s": span_s, "out_e": t, "text": ph["text"], "kw": has_kw, "jump": not contiguous})
-        prev_src_end, prev_id = segs[-1][1], ph["id"]
+        spans.append({"pi": pi, "out_s": span_s, "out_e": t, "text": ph["text"], "kw": has_kw, "jump": not contiguous,
+                      "segs": mapping, "src": (segs[0][0], segs[-1][1]), "media": ph.get("media"),
+                      "words": [w for w in words if w["e"] > segs[0][0] and w["s"] < segs[-1][1]
+                                and w["t"].strip() not in fillers]})
+        prev_src_end, prev_id = segs[-1][1], (ph["id"] if p is not None else None)
     return pieces, spans, t
 
 
@@ -422,6 +441,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ev = []
     x, y = W // 2, H - cap_mv
     active_on = bool(cfg.get("active_word")) and anim != "type"
+    word_timing = cfg.get("caption_timing", "word") == "word"
     if subtitles:
         for sp in spans:
             parts = _chunks(sp["text"], int(cfg.get("caption_syllables", 6)))
@@ -430,31 +450,52 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             toks = [_tokens(p) for p in parts]
             syl = [sum(t["syl"] for t in tk) or 1 for tk in toks]
             dur = sp["out_e"] - sp["out_s"]
-            t = sp["out_s"]
-            for chunk, tk, n in zip(parts, toks, syl):
-                d = dur * n / sum(syl)
+            sched = timing.schedule(parts, toks, sp) if word_timing else None
+            if sched:  # follow the speech
+                starts, tok_starts = sched
+            else:      # even timing by syllable count
+                starts, acc = [], sp["out_s"]
+                for n in syl:
+                    starts.append(acc)
+                    acc += dur * n / sum(syl)
+                tok_starts = None
+            for li, (chunk, tk, n) in enumerate(zip(parts, toks, syl)):
+                t = starts[li]
+                d = (starts[li + 1] if li + 1 < len(parts) else sp["out_e"]) - t
+                if d <= 0.02:
+                    continue
                 kw = _kw_ranges(chunk, keywords)
                 lead = extra + _anim(anim, x, y)
+                words = [i for i, w in enumerate(tk) if not w["space"]]
+                if tok_starts:  # when each word starts, relative to the line
+                    rel = [max(0.0, tok_starts[li][i] - t) for i in words]
+                else:
+                    rel, acc = [], 0.0
+                    for i in words:
+                        rel.append(acc)
+                        acc += d * tk[i]["syl"] / n
                 if anim == "type":
-                    reveal = min(d * 0.75, 0.09 * n)
-                    cs = {i: max(1, int(round(reveal * 100 * w["syl"] / n))) for i, w in enumerate(tk) if not w["space"]}
+                    if tok_starts:  # reveal each word as it is spoken
+                        cs = {i: max(1, int(round(((rel[k + 1] if k + 1 < len(rel) else min(d, rel[k] + 0.3)) - rel[k]) * 100)))
+                              for k, i in enumerate(words)}
+                    else:
+                        reveal = min(d * 0.75, 0.09 * n)
+                        cs = {i: max(1, int(round(reveal * 100 * tk[i]["syl"] / n))) for i in words}
                     hide = r"\2a&HFF&" + ("" if bs == 4 else r"\shad0")  # with a BorderStyle-4 box, \shad is its padding
                     text = "{" + extra + hide + "}" + _line(tk, kw, cfg, c, reveal_cs=cs)
                     ev.append(f"Dialogue: 1,{_ass_time(t)},{_ass_time(t + d)},Cap,,0,0,0,,{text}")
                 elif active_on:
-                    words = [i for i, w in enumerate(tk) if not w["space"]]
-                    wt = t
                     for k, i in enumerate(words):
-                        wd = d * tk[i]["syl"] / n
-                        end = t + d if k == len(words) - 1 else wt + wd
+                        ws = t + rel[k]
+                        we = t + (rel[k + 1] if k + 1 < len(words) else d)
+                        if we - ws < 0.02 and k + 1 < len(words):
+                            continue
                         tags = "{" + (lead if k == 0 else extra) + "}"
-                        ev.append(f"Dialogue: 1,{_ass_time(wt)},{_ass_time(end)},Cap,,0,0,0,,"
+                        ev.append(f"Dialogue: 1,{_ass_time(ws)},{_ass_time(we)},Cap,,0,0,0,,"
                                   f"{tags}{_line(tk, kw, cfg, c, active=i, first=(k == 0))}")
-                        wt += wd
                 else:
                     ev.append(f"Dialogue: 1,{_ass_time(t)},{_ass_time(t + d)},Cap,,0,0,0,,"
                               f"{{{lead}}}{_line(tk, kw, cfg, c)}")
-                t += d
     hook = (clip.get("hook_text") or "").strip()
     if hook and cfg.get("hook_enabled", True):
         hd = min(float(cfg.get("hook_duration", 3)), total)

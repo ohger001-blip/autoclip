@@ -63,13 +63,14 @@ Rules:
 - Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists."""
 
 
-def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syllables=6):
+def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syllables=6, glossary_note=""):
     lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
     user = (
         f"Product context from the seller (may be empty): {context or '-'}\n\n"
         f"Make {n_clips} clips, each {min_s}-{max_s} seconds long.\n"
-        f"Subtitle lines: about {syllables} Thai syllables each.\n\n"
-        f"Transcript phrases:\n{lines}"
+        f"Subtitle lines: about {syllables} Thai syllables each.\n"
+        + (glossary_note + "\n" if glossary_note else "")
+        + f"\nTranscript phrases:\n{lines}"
     )
     log(f"ส่งบทพูด {len(phrases)} ท่อนให้ Claude เลือกไฮไลท์…")
     client = anthropic.Anthropic()
@@ -92,16 +93,17 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syll
     return {"product": data.get("product", ""), "clips": clips}
 
 
-def _extract(resp):
+def _extract(resp, tool=None, key="clips"):
+    tool = tool or TOOL
     for b in resp.content:
-        if b.type == "tool_use" and b.name == TOOL["name"]:
+        if b.type == "tool_use" and b.name == tool["name"]:
             return b.input
     text = "".join(getattr(b, "text", "") for b in resp.content if b.type == "text")
     m = re.search(r"\{.*\}", text, re.S)  # last resort: JSON written as plain text
     if m:
         try:
             d = json.loads(m.group(0))
-            if isinstance(d, dict) and "clips" in d:
+            if isinstance(d, dict) and key in d:
                 return d
         except ValueError:
             pass
@@ -111,33 +113,34 @@ def _extract(resp):
 _NO_FORCED_TOOL = set()  # models that rejected a forced tool_choice this session
 
 
-def _ask(client, model, user, log):
-    """Get the clip plan as a submit_clips tool call.
+def _ask(client, model, user, log, system=None, tool=None, key="clips"):
+    """Get the answer as a tool call (by default the clip plan via submit_clips).
 
     Some models reject a forced tool_choice; then fall back to 'auto' with an explicit instruction,
     and nudge once more if the model answered without calling the tool.
     """
-    base = dict(model=model, max_tokens=16000, system=SYSTEM, tools=[TOOL])
+    tool = tool or TOOL
+    base = dict(model=model, max_tokens=16000, system=system or SYSTEM, tools=[tool])
     messages = [{"role": "user", "content": user}]
     try:
         if model in _NO_FORCED_TOOL:
             raise LookupError
-        resp = client.messages.create(**base, tool_choice={"type": "tool", "name": TOOL["name"]}, messages=messages)
+        resp = client.messages.create(**base, tool_choice={"type": "tool", "name": tool["name"]}, messages=messages)
     except (anthropic.BadRequestError, LookupError) as e:
         if isinstance(e, anthropic.BadRequestError) and "tool_choice" not in str(e):
             raise
         _NO_FORCED_TOOL.add(model)
-        messages = [{"role": "user", "content": user + "\n\nSubmit your answer by calling the submit_clips tool."}]
+        messages = [{"role": "user", "content": user + f"\n\nSubmit your answer by calling the {tool['name']} tool."}]
         resp = client.messages.create(**base, tool_choice={"type": "auto"}, messages=messages)
-    data = _extract(resp)
+    data = _extract(resp, tool, key)
     if data is None:
         log("Claude ยังไม่ส่งผลในรูปแบบที่ต้องการ → ขออีกครั้ง…")
         messages = messages + [{"role": "assistant", "content": resp.content},
-                               {"role": "user", "content": "Please call the submit_clips tool now with your final clips."}]
+                               {"role": "user", "content": f"Please call the {tool['name']} tool now with your final answer."}]
         resp = client.messages.create(**base, tool_choice={"type": "auto"}, messages=messages)
-        data = _extract(resp)
+        data = _extract(resp, tool, key)
     if data is None:
-        raise RuntimeError("Claude ไม่ได้ส่งรายการคลิปกลับมา ลองกดวิเคราะห์อีกครั้ง")
+        raise RuntimeError("Claude ไม่ได้ส่งผลกลับมาในรูปแบบที่ใช้ได้ ลองกดอีกครั้ง")
     return data
 
 
