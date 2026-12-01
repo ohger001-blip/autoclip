@@ -1,4 +1,6 @@
 """Turn one selected clip into a finished 9:16 MP4: cuts, zoom, subtitles, SFX, music, loudness."""
+import difflib
+import functools
 import hashlib
 import math
 import os
@@ -7,12 +9,79 @@ import shutil
 import subprocess
 import tempfile
 
+from pythainlp.corpus import thai_words
 from pythainlp.tokenize import syllable_tokenize, word_tokenize
+from pythainlp.util import dict_trie
 
 import timing
 
 _ENCODER = None
 _BOX4 = None
+
+
+# ---------------------------------------------------------------- filler words
+# Also real words, or what Whisper writes for something else ("อ่า ปากค้าง" for "อ้าปากค้าง"): these are only cut out
+# when the subtitle text - corrected by Claude or by the user - no longer has them.
+_MAYBE_FILLER = {"เออ", "อ่า", "อ้า"}
+
+
+@functools.lru_cache(maxsize=4)
+def _filler_tools(fillers):
+    """(search pattern, dictionary for word_tokenize) for a tuple of filler words."""
+    words = sorted({f.strip() for f in fillers if f and f.strip()}, key=len, reverse=True)
+    if not words:
+        return None, None
+    # followed by a silent letter it is part of a loan word ("เออร์โก...")
+    pattern = "|".join(re.escape(w) for w in words)
+    return re.compile(f"(?:{pattern})(?![ก-ฮ][ิุ]?์)"), dict_trie(set(thai_words()) | set(words))
+
+
+def _still_in_text(spoken, text, a, b):
+    """Whether the letters spoken[a:b] are (mostly) there in the subtitle text too, at the same place."""
+    left, word = [c for c in spoken[:a] if not c.isspace()], [c for c in spoken[a:b] if not c.isspace()]
+    right = [c for c in spoken[b:] if not c.isspace()]
+    shown = [c for c in text if not c.isspace() and c != "|"]
+    sm = difflib.SequenceMatcher(None, left + word + right, shown, autojunk=False)
+    lo, hi = len(left), len(left) + len(word)
+    same = sum(max(0, min(m.a + m.size, hi) - max(m.a, lo)) for m in sm.get_matching_blocks())
+    return same * 2 >= len(word)
+
+
+def find_fillers(words, text, fillers):
+    """Filler words among the Whisper words of one phrase: [[index, ...], ...], one list per filler word.
+
+    For Thai, Whisper's "words" are fragments of a few letters, so fillers are looked for in the joined text, and
+    only where they stand as words of their own (not the "อ่า" in "อ่าน")."""
+    pattern, trie = _filler_tools(tuple(fillers))
+    spoken = "".join(w["t"] for w in words)
+    if pattern is None or not pattern.search(spoken):
+        return []
+    edges, pos = {0}, 0
+    for tok in word_tokenize(spoken, engine="newmm", keep_whitespace=True, custom_dict=trie):
+        pos += len(tok)
+        edges.add(pos)
+    spans, pos = [], 0  # where each piece's letters lie in the joined text, without the spaces around them
+    for w in words:
+        t = w["t"]
+        spans.append((pos + len(t) - len(t.lstrip()), pos + len(t.rstrip())))
+        pos += len(t)
+    out = []
+    for m in pattern.finditer(spoken):
+        a, b = m.span()
+        if a not in edges:
+            continue
+        if m.group() not in _MAYBE_FILLER:  # its last letter may be drawn out ("อืมมม", but not the "ม" of "อืมมาก")
+            last, n = spoken[b - 1], len(spoken)
+            while b < n and spoken[b] == last and (b not in edges or b + 1 in edges):
+                b += 1
+        elif _still_in_text(spoken, text, a, b):
+            continue
+        if b not in edges:
+            continue
+        hit = [i for i, (s, e) in enumerate(spans) if s < e and s >= a and e <= b]
+        if hit:
+            out.append(hit)
+    return out
 
 
 # ---------------------------------------------------------------- planning
@@ -26,7 +95,6 @@ def plan_clip(clip, by_id, cfg):
     A phrase normally points at a transcript phrase ("id"); with "s"/"e" it uses that exact source range
     instead (the user moved the cut points), and with no usable id it is a free range typed by the user.
     """
-    fillers = set(cfg["fillers"])
     keywords = [k for k in clip.get("keywords", []) if k]
     pieces, spans = [], []
     t = 0.0
@@ -50,8 +118,12 @@ def plan_clip(clip, by_id, cfg):
         if contiguous and prev_src_end is not None:
             start = max(start, prev_src_end)
         # cut out filler words
-        holes = [(w["s"], w["e"]) for w in words
-                 if w["t"].strip() in fillers and w["e"] - w["s"] >= 0.12 and w["s"] >= start and w["e"] <= end]
+        holes, cut_out = [], set()
+        for hit in find_fillers(words, ph["text"], cfg["fillers"]):
+            hs, he = words[hit[0]]["s"], words[hit[-1]]["e"]
+            if he - hs >= 0.12 and hs >= start and he <= end:
+                holes.append((hs, he))
+                cut_out.update(hit)
         segs, cur = [], start
         for hs, he in holes:
             if hs - cur > 0.15:
@@ -78,8 +150,8 @@ def plan_clip(clip, by_id, cfg):
             t += e - s
         spans.append({"pi": pi, "out_s": span_s, "out_e": t, "text": ph["text"], "kw": has_kw, "jump": not contiguous,
                       "segs": mapping, "src": (segs[0][0], segs[-1][1]), "media": ph.get("media"),
-                      "words": [w for w in words if w["e"] > segs[0][0] and w["s"] < segs[-1][1]
-                                and w["t"].strip() not in fillers]})
+                      "words": [w for i, w in enumerate(words) if w["e"] > segs[0][0] and w["s"] < segs[-1][1]
+                                and i not in cut_out]})
         prev_src_end, prev_id = segs[-1][1], (ph["id"] if p is not None else None)
     return pieces, spans, t
 

@@ -9,6 +9,9 @@ import subprocess
 import numpy as np
 
 
+_DLL_DIRS = set()  # added once: this runs before every transcription, and PATH has a length limit
+
+
 def _add_cuda_dlls():
     """On Windows, make pip-installed CUDA libs (nvidia-cublas/cudnn) loadable."""
     if os.name != "nt":
@@ -16,6 +19,9 @@ def _add_cuda_dlls():
     dirs = site.getsitepackages() + [site.getusersitepackages()]
     for sp in dirs:
         for d in glob.glob(os.path.join(sp, "nvidia", "*", "bin")):
+            if d in _DLL_DIRS:
+                continue
+            _DLL_DIRS.add(d)
             try:
                 os.add_dll_directory(d)
             except OSError:
