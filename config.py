@@ -1,8 +1,12 @@
 """Settings: defaults, overridden by settings.json and .env (ANTHROPIC_API_KEY)."""
 import json
 import os
+import shutil
+import threading
+import time
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_save_lock = threading.Lock()
 
 DEFAULTS = {
     # Speech-to-text (faster-whisper)
@@ -39,6 +43,8 @@ DEFAULTS = {
     "cta_text_color": "#FFFFFF", "cta_box_color": "#EE2A2A", "cta_highlight_color": "#FFE500",
     "cta_outline_width": 6, "cta_opacity": 100, "cta_keyword_fx": "none",
     "cta_pos_pct": 40, "cta_duration": 3.0,
+    # Hot folder (e.g. one synced with Google Drive): videos dropped there are cut and rendered on their own
+    "watch_folder": "", "watch_on": False, "watch_clips": 4, "watch_length": "mid", "watch_awake": True,
     # Inserts: product pictures / B-roll shown over the talking head on chosen subtitle rows (the voice goes on)
     "media_mode": "full",        # full = cut to the picture | card = floating card, the speaker stays visible
     "media_fit": "auto",         # full screen: auto | cover (crop to fill) | contain (whole picture on a blurred copy)
@@ -149,10 +155,20 @@ LABEL_TEMPLATES = {
 def save_settings(updates):
     """Persist UI style choices to settings.json so they load next time."""
     path = os.path.join(APP_DIR, "settings.json")
-    data = {}
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    data.update(updates)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    with _save_lock:
+        data = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        data.update(updates)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        for _ in range(8):  # swapped in whole, so a reader never meets half a file
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:  # Windows: another part of the program is reading the file this instant
+                time.sleep(0.05)
+        shutil.copyfile(tmp, path)
+        os.remove(tmp)

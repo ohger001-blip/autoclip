@@ -236,11 +236,23 @@ def add_job(upload_id, context="", clips=4, length="mid", auto=True):
     up = _uploads.get(upload_id)
     if not up or not up["file"]:
         raise Refused("ไฟล์ยังส่งไม่ครบ", 409)
-    lo, hi = LENGTHS.get(length, LENGTHS["mid"])
-    job = {"id": secrets.token_hex(4), "name": up["name"], "path": up["file"], "context": str(context or "")[:600],
-           "n": min(max(int(clips or 4), 1), 8), "min": lo, "max": hi, "auto": bool(auto), "at": time.time(),
-           "state": "queued" if auto else "saved", "status": "", "progress": 0.0, "project": None, "clips": 0}
+    job = enqueue(up["name"], up["file"], context, clips, length, auto)
     _uploads.pop(upload_id, None)
+    return job
+
+
+def enqueue(name, path, context="", clips=4, length="mid", auto=True, fetch=None, on_start=None, on_done=None):
+    """Add a video to the work queue (one is cut at a time). Returns the job.
+
+    fetch:    a file to copy to `path` first (a video waiting in a synced folder);
+    on_start: called as on_start(job) when its turn comes;
+    on_done:  called as on_done(job, project or None, error or None) when the job has ended.
+    """
+    lo, hi = LENGTHS.get(length, LENGTHS["mid"])
+    job = {"id": secrets.token_hex(4), "name": name, "path": path, "context": str(context or "")[:600],
+           "n": min(max(int(clips or 4), 1), 8), "min": lo, "max": hi, "auto": bool(auto), "at": time.time(),
+           "state": "queued" if auto else "saved", "status": "", "progress": 0.0, "project": None, "clips": 0,
+           "fetch": fetch, "on_start": on_start, "on_done": on_done}
     _jobs.append(job)
     del _jobs[:-20]
     if auto:
@@ -257,6 +269,45 @@ def _work():
         _run(_queue.get())
 
 
+class NotReady(RuntimeError):
+    """The file to fetch was still changing: it has not arrived whole yet."""
+
+
+def _fetch(job):
+    """Bring a video that waits in a synced folder onto this disk (reading it makes the sync app download it)."""
+    src, dst = job["fetch"], job["path"]
+
+    def discard():  # half a video must not wait in the inbox as if it were whole
+        for clean in (lambda: os.remove(dst), lambda: os.rmdir(os.path.dirname(dst))):
+            try:
+                clean()
+            except OSError:
+                pass
+
+    try:
+        before = os.stat(src)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        total, done = max(before.st_size, 1), 0
+        with open(src, "rb") as fi, open(dst, "wb") as fo:
+            while True:
+                buf = fi.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                fo.write(buf)
+                done += len(buf)
+                job["status"] = f"กำลังดึงไฟล์จากโฟลเดอร์ที่ซิงก์… {min(done * 100 // total, 100)}%"
+        after = os.stat(src)
+    except OSError as e:
+        discard()
+        raise RuntimeError(f"ดึงไฟล์จากโฟลเดอร์ที่ซิงก์ไม่สำเร็จ ({e.strerror or e})") from e
+    if (before.st_size, before.st_mtime) != (after.st_size, after.st_mtime) or done != after.st_size:
+        discard()
+        raise NotReady("ไฟล์ยังเปลี่ยนอยู่ระหว่างที่ดึงมา (ยังมาไม่ครบ)")
+    if not project._probe(dst):
+        discard()
+        raise RuntimeError("เปิดไฟล์วิดีโอนี้ไม่ได้ (ไฟล์อาจเสีย หรือยังซิงก์มาไม่ครบ)")
+
+
 def _run(job):
     """Cut and render one video sent from a phone, start to finish, with the settings saved in the app."""
     import pipeline
@@ -269,9 +320,14 @@ def _run(job):
         if text:
             job["status"] = text
 
+    proj, error = None, None
     try:
         job.update(state="working", status="เริ่มงาน…")
         log(f"เริ่ม {job['name']}")
+        if job.get("on_start"):
+            job["on_start"](job)
+        if job.get("fetch"):
+            _fetch(job)
         proj, done = pipeline.run(job["path"], job["context"], job["n"], job["min"], job["max"],
                                   load_settings(), log, progress)
         job.update(state="done", progress=1.0, clips=done, project=proj["name"], status="")
@@ -283,9 +339,15 @@ def _run(job):
             except OSError:
                 pass
     except Exception as e:
+        error = e
         job.update(state="error", status=(str(e) or type(e).__name__)[:300])
         # our own messages (RuntimeError) explain themselves; anything else gets its trace for troubleshooting
-        log("ไม่สำเร็จ: " + (str(e) if type(e) is RuntimeError else traceback.format_exc()[-1500:]))
+        log("ไม่สำเร็จ: " + (str(e) if type(e) in (RuntimeError, NotReady) else traceback.format_exc()[-1500:]))
+    if job.get("on_done"):
+        try:
+            job["on_done"](job, proj if error is None else None, error)
+        except Exception:
+            log("ส่งผลกลับไม่สำเร็จ: " + traceback.format_exc()[-800:])
 
 
 def jobs_view():

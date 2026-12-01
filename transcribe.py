@@ -35,7 +35,10 @@ def load_audio(path, sr=16000):
            "-f", "s16le", "-"]
     r = subprocess.run(cmd, capture_output=True)
     if r.returncode != 0:
-        raise RuntimeError("อ่านเสียงจากไฟล์ไม่ได้: " + r.stderr.decode("utf-8", "replace")[-300:])
+        err = r.stderr.decode("utf-8", "replace")
+        if "does not contain any stream" in err:  # ffmpeg's way of saying there is no audio track
+            raise RuntimeError("วิดีโอนี้ไม่มีเสียง จึงถอดคำพูดไม่ได้")
+        raise RuntimeError("อ่านเสียงจากไฟล์ไม่ได้: " + err[-300:])
     return np.frombuffer(r.stdout, np.int16).astype(np.float32) / 32768.0
 
 

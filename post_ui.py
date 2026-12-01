@@ -1,4 +1,6 @@
-"""Tab ⑤ โพสต์: send rendered clips to YouTube / Facebook / TikTok, or over Wi-Fi to a phone."""
+"""Tab ⑤ โพสต์: send rendered clips to YouTube / Facebook / TikTok, or over Wi-Fi to a phone.
+
+Also the two ways in from a phone: the phone page (home network) and the watched folder (Google Drive, anywhere)."""
 import html
 import re
 import time
@@ -14,6 +16,8 @@ import post_tiktok
 import post_youtube
 import posting
 import project
+import watch
+from config import load_settings, save_settings
 
 NOW, LATER = "โพสต์ทันที", "ตั้งเวลา"
 PRIVACY = {"สาธารณะ": "public", "ไม่เป็นสาธารณะ (เฉพาะคนมีลิงก์)": "unlisted", "ส่วนตัว": "private"}
@@ -294,6 +298,65 @@ def phone_new_link(confirmed):
     return phone_view()
 
 
+# ---------------------------------------------------------------- watched folder
+WATCH_CLIPS = (2, 3, 4, 6, 8)
+WATCH_LENGTHS = [("คลิปละ 15–30 วิ", "short"), ("คลิปละ 20–45 วิ", "mid"), ("คลิปละ 40–90 วิ", "long")]
+
+
+def _watch_options():
+    """(folder, clips, length, keep awake) as saved, made safe for the controls."""
+    cfg = load_settings()
+    clips = cfg.get("watch_clips", 4)
+    length = cfg.get("watch_length", "mid")
+    return (cfg.get("watch_folder", ""), clips if clips in WATCH_CLIPS else 4,
+            length if length in phone.LENGTHS else "mid", bool(cfg.get("watch_awake", True)))
+
+
+def watch_view():
+    """(status, show 'start' button, show 'stop' button)"""
+    on = watch.running()
+    return watch.status_md(), gr.update(visible=not on), gr.update(visible=on)
+
+
+def watch_find():
+    found = watch.detect()
+    if not found:
+        gr.Warning("ไม่พบ Google Drive ในเครื่องนี้ — ติดตั้งและเปิด Google Drive for desktop ก่อน "
+                   "หรือคัดลอกที่อยู่โฟลเดอร์จาก File Explorer มาวางในช่องเอง", duration=12)
+        return gr.update()
+    gr.Info(f"พบ Google Drive แล้ว — กด \"เริ่มเฝ้าโฟลเดอร์\" ได้เลย (ถ้ายังไม่มีโฟลเดอร์ {watch.SUBFOLDER} โปรแกรมจะสร้างให้)")
+    return found[0]
+
+
+def watch_save(clips, length, awake):
+    save_settings({"watch_clips": int(clips), "watch_length": length, "watch_awake": bool(awake)})
+
+
+def watch_start(folder, clips, length, awake, asked):
+    try:
+        path = watch.check(folder)
+    except ValueError as e:
+        raise _err(e)
+    n = watch.count(path)
+    if n and asked != path:  # videos are already waiting there: every one of them would be cut, and moved
+        gr.Warning(f"โฟลเดอร์นี้มีวิดีโออยู่แล้ว {n} ไฟล์ — ถ้าเริ่มเฝ้า โปรแกรมจะตัดทุกไฟล์ (ใช้เวลาและเครดิต Claude "
+                   f"ตามจำนวน) แล้วย้ายไฟล์ไปไว้ใน \"{watch.ORIG_DIR}\" · ถ้าตั้งใจแบบนั้นให้กดเริ่มอีกครั้ง "
+                   "ถ้าไม่ ให้เลือกโฟลเดอร์ว่างแทน", duration=None)
+        return (*watch_view(), path, path)
+    watch_save(clips, length, awake)
+    try:
+        path = watch.start(path)
+    except ValueError as e:
+        raise _err(e)
+    gr.Info("เริ่มเฝ้าโฟลเดอร์แล้ว — วิดีโอที่วางในโฟลเดอร์นี้จะถูกตัดและเรนเดอร์ให้เอง")
+    return (*watch_view(), path, "")
+
+
+def watch_stop():
+    watch.stop()
+    return watch_view()
+
+
 # ---------------------------------------------------------------- UI
 def _saved(section, key):
     return "บันทึกไว้แล้ว — เว้นว่างได้" if accounts.get(section).get(key) else ""
@@ -335,6 +398,26 @@ def build(state):
                         phone_key_btn = gr.Button("เปลี่ยนลิงก์ใหม่", size="sm", visible=False)
                     phone_ok = gr.Checkbox(visible=False)
                     gr.Markdown(post_guides.PHONE)
+                w_folder, w_clips, w_length, w_awake = _watch_options()
+                with gr.Accordion("☁️ นอกบ้าน — ส่งวิดีโอและรับคลิปผ่าน Google Drive",
+                                  open=bool(load_settings().get("watch_on")), elem_id="watch-panel"):
+                    watch_box = gr.Markdown(watch.status_md(), elem_id="watch-status")
+                    watch_folder = gr.Textbox(value=w_folder, max_lines=1, elem_id="watch-folder",
+                                              label="โฟลเดอร์ที่ให้โปรแกรมเฝ้า (อยู่ใน Google Drive บนคอมเครื่องนี้)",
+                                              placeholder="เช่น G:\\My Drive\\AutoClip")
+                    with gr.Row():
+                        watch_clips = gr.Dropdown([(f"{n} คลิป", n) for n in WATCH_CLIPS], value=w_clips,
+                                                  label="ตัดวิดีโอละ", min_width=110)
+                        watch_length = gr.Dropdown(WATCH_LENGTHS, value=w_length, label="ความยาว", min_width=150)
+                    watch_awake = gr.Checkbox(w_awake, label="กันคอมเข้าโหมดสลีปเองระหว่างเฝ้า (จอดับได้ตามปกติ)")
+                    with gr.Row():
+                        watch_find_btn = gr.Button("ค้นหา Google Drive ในเครื่องนี้", size="sm")
+                        watch_on_btn = gr.Button("เริ่มเฝ้าโฟลเดอร์", size="sm", variant="primary")
+                        watch_off_btn = gr.Button("หยุดเฝ้า", size="sm", visible=False)
+                    watch_asked = gr.State("")
+                    watch_timer = gr.Timer(10)
+                    with gr.Accordion("วิธีตั้งค่าและใช้งาน", open=not load_settings().get("watch_on")):
+                        gr.Markdown(post_guides.WATCH)
                 with gr.Accordion("บัญชีที่เชื่อมต่อ (ตั้งค่าครั้งเดียว)", open=True):
                     gr.Markdown("รหัสและโทเคนทั้งหมดเก็บในไฟล์ `accounts.json` บนเครื่องนี้เท่านั้น "
                                 "ไม่ถูกส่งไปที่อื่นนอกจากแพลตฟอร์มนั้น ๆ — อย่าส่งไฟล์นี้หรือค่าพวกนี้ให้ใคร")
@@ -406,14 +489,24 @@ def build(state):
     phone_key_btn.click(phone_new_link, phone_ok, phone_outs,
                         js="() => [confirm('เปลี่ยนลิงก์ใหม่? ลิงก์และบุ๊กมาร์กเดิมบนมือถือจะใช้ไม่ได้ ต้องสแกน QR ใหม่')]")
 
+    watch_outs = [watch_box, watch_on_btn, watch_off_btn]
+    watch_find_btn.click(watch_find, None, watch_folder)
+    watch_on_btn.click(watch_start, [watch_folder, watch_clips, watch_length, watch_awake, watch_asked],
+                       watch_outs + [watch_folder, watch_asked])
+    watch_off_btn.click(watch_stop, None, watch_outs)
+    for comp in (watch_clips, watch_length, watch_awake):
+        comp.input(watch_save, [watch_clips, watch_length, watch_awake], None, show_progress="hidden")
+    watch_timer.tick(watch_view, None, watch_outs, show_progress="hidden")
+
     def on_load():
         yt, fb, tt = accounts.get("youtube"), accounts.get("facebook"), accounts.get("tiktok")
-        return (*phone_view(), post_youtube.status_text(), post_facebook.status_text(), post_tiktok.status_text(),
+        return (*phone_view(), *watch_view(), *_watch_options(),
+                post_youtube.status_text(), post_facebook.status_text(), post_tiktok.status_text(),
                 _fb_pages(), yt.get("client_id", ""), fb.get("app_id", ""), tt.get("client_key", ""),
                 gr.update(placeholder=_saved("youtube", "client_secret")),
                 gr.update(placeholder=_saved("facebook", "app_secret")),
                 gr.update(placeholder=_saved("tiktok", "client_secret")))
 
-    load_outs = phone_outs + [yt_status, fb_status, tt_status, fb_page, yt_id, fb_id, tt_key,
-                              yt_secret, fb_secret, tt_secret]
+    load_outs = (phone_outs + watch_outs + [watch_folder, watch_clips, watch_length, watch_awake]
+                 + [yt_status, fb_status, tt_status, fb_page, yt_id, fb_id, tt_key, yt_secret, fb_secret, tt_secret])
     return types.SimpleNamespace(tab=tab, on_load=on_load, load_outs=load_outs)

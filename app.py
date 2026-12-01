@@ -32,6 +32,7 @@ import json  # noqa: E402
 import glossary  # noqa: E402
 import phone  # noqa: E402
 import post_ui  # noqa: E402
+import watch  # noqa: E402
 import project  # noqa: E402
 import timeline  # noqa: E402
 import sfx as sfxlib  # noqa: E402
@@ -864,8 +865,11 @@ SYNC_JS = """
 </script>
 """
 
-with open(os.path.join(APP_DIR, "timeline.js"), encoding="utf-8") as _f:
-    HEAD = SYNC_JS + "<script>\n" + _f.read() + "\n</script>"
+try:
+    with open(os.path.join(APP_DIR, "timeline.js"), encoding="utf-8") as _f:
+        HEAD = SYNC_JS + "<script>\n" + _f.read() + "\n</script>"
+except OSError:  # an update that did not finish: everything else still works, the next start repairs it
+    HEAD = SYNC_JS
 
 CSS = """
 /* Gradio hides overflow on its outer box, which stops "sticky" panels from following the window. */
@@ -1231,5 +1235,6 @@ def _clean_uploads(max_age_h=36):
 if __name__ == "__main__":
     _clean_uploads()
     phone.autostart()
+    watch.autostart()
     demo.queue().launch(inbrowser=not RESTARTED, server_port=7860, css=CSS, head=HEAD,
                         allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])
