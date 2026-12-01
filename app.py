@@ -1,9 +1,9 @@
 """AutoClip — local web UI: drop a product review, get affiliate-ready short clips.
 
-Tabs: ① วิเคราะห์ (transcribe + Claude picks clips, or reopen saved work) → ② แก้ซับ → ③ สไตล์ → ④ เรนเดอร์.
+Tabs: ① วิเคราะห์ (transcribe + Claude picks clips, or reopen saved work) → ② แก้ซับ → ③ สไตล์ → ④ เรนเดอร์
+→ ⑤ โพสต์ (YouTube / Facebook / TikTok draft / send to phone).
 """
 import os
-import sys
 
 # Settings and the self-update come first, before the heavy imports: if a release ever breaks the app,
 # the next start can still fetch the fixed version.
@@ -30,6 +30,8 @@ import traceback  # noqa: E402
 import gradio as gr  # noqa: E402
 
 import glossary  # noqa: E402
+import phone  # noqa: E402
+import post_ui  # noqa: E402
 import project  # noqa: E402
 import sfx as sfxlib  # noqa: E402
 from config import FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, save_settings  # noqa: E402
@@ -853,6 +855,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     files = gr.Files(label="ดาวน์โหลด (mp4 + แคปชัน .txt)")
                     notes = gr.Markdown()
 
+        # ---------------- ⑤ post
+        post = post_ui.build(state)
+
     # ---- update
     upd_check.click(check_update, None, [upd_msg, upd_go])
     auto_upd.input(lambda v: save_settings({"auto_update": bool(v)}), auto_upd, None)
@@ -920,6 +925,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                      [render_log, state, render_pick, gallery, files, notes], show_progress_on=render_log)
     folder_btn.click(open_folder, state, None)
 
+    # ---- ⑤ post
+    demo.load(post.on_load, None, post.load_outs, show_progress="hidden")
+
 
 def _clean_uploads(max_age_h=36):
     """Old uploads are safe to drop: every project keeps its own link/copy of its video."""
@@ -944,5 +952,6 @@ def _clean_uploads(max_age_h=36):
 
 if __name__ == "__main__":
     _clean_uploads()
+    phone.autostart()
     demo.queue().launch(inbrowser=not RESTARTED, server_port=7860, css=CSS, head=SYNC_JS,
                         allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])

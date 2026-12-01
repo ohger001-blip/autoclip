@@ -33,6 +33,7 @@ TOOL = {
                         },
                         "keywords": {"type": "array", "items": {"type": "string"}, "description": "2-6 words to highlight in subtitles (price, discount, key benefit, product name)"},
                         "cta_text": {"type": "string", "description": "End-screen call to action, max ~25 Thai chars"},
+                        "post_title": {"type": "string", "description": "Public title of the post (YouTube Shorts title) in Thai, max 60 characters: makes people want to watch and names the product; no hashtags"},
                         "caption": {"type": "string", "description": "Post caption in Thai, 1-3 sentences, with a soft CTA"},
                         "hashtags": {"type": "array", "items": {"type": "string"}},
                     },
@@ -146,7 +147,7 @@ def _ask(client, model, user, log, system=None, tool=None, key="clips"):
 
 def _fix_breaks(text, syllables):
     """Make sure every phrase has line breaks: keep Claude's, split any line that is far too long, or add them."""
-    from render import _syllables, _words, smart_split
+    from render import _words, smart_split
 
     parts = [p.strip() for p in text.split("|") if p.strip()] if "|" in text else smart_split(text, syllables)
     out = []

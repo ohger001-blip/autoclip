@@ -637,7 +637,7 @@ def render_clip(src, clip, by_id, out_path, work_dir, cfg, sfx, music=None,
         fc = ["-/filter_complex", "filter.txt"] if _ffmpeg_major() >= 7 else ["-filter_complex_script", "filter.txt"]
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args, *fc,
-           "-map", "[vout]", "-map", "[aout]", *_encoder(), "-r", str(fps),
+           "-map", "[vout]", "-map", "[aout]", *_encoder(), "-r", str(fps), "-g", str(int(fps) * 2),
            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", os.path.abspath(out_path)]
     r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:

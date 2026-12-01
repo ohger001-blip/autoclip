@@ -6,3 +6,5 @@ nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
 truststore>=0.9
 certifi
+httpx
+segno>=1.5
