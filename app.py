@@ -27,6 +27,7 @@ import traceback  # noqa: E402
 
 import gradio as gr  # noqa: E402
 
+import html  # noqa: E402
 import json  # noqa: E402
 
 import glossary  # noqa: E402
@@ -265,8 +266,10 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         fixed = glossary.fix_clips(sel["clips"], g)
         if fixed:
             log(f"แก้คำตามพจนานุกรม {fixed} จุด")
+        glossary.fix_products(sel.get("products"), g)
         progress(0.97, desc="บันทึกงาน…")
-        proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""))
+        proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""),
+                                   sel.get("products"))
         progress(1.0, desc="เสร็จ")
         log("เสร็จ → ตรวจ/แก้ซับในแท็บ ② แล้ว ③ ปรับสไตล์ และ ④ เรนเดอร์ (งานนี้ถูกบันทึกไว้ เปิดกลับมาทำต่อได้)")
         yield _loaded(proj, "\n".join(logs))
@@ -274,6 +277,39 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         log(f"ผิดพลาด: {e}")
         log(traceback.format_exc()[-1500:])
         yield idle()
+
+
+def _mmss(t):
+    return f"{int(t) // 60}:{int(t) % 60:02d}"
+
+
+def products_view(state):
+    """Tab ②: what is for sale in this video - name, price, where in the video, which clips sell it."""
+    rows, rest = project.product_rows(state) if state else ([], [])
+    if not rows:
+        return gr.update(visible=False), ""
+    esc = html.escape
+    body = ""
+    for r in rows:
+        clips = "".join(f"<span class='pd-clip'>{esc(project.clip_label(c))}</span>" for c in r["clips"])
+        when = f"{_mmss(r['s'])}–{_mmss(r['e'])}" if r["s"] is not None else "-"
+        note = f"<div class='pd-note'>{esc(r['note'])}</div>" if r["note"] else ""
+        price = f"<b>{esc(r['price'])}</b>" if r["price"] else "<span class='pd-none'>ไม่ได้พูดราคา</span>"
+        body += (f"<tr><td>{r['n']}</td><td><b>{esc(r['name'])}</b>{note}</td><td>{price}</td><td>{when}</td>"
+                 f"<td>{clips or '<span class=pd-none>ยังไม่มีคลิป</span>'}</td></tr>")
+    priced = sum(1 for r in rows if r["price"])
+    empty = sum(1 for r in rows if not r["clips"])
+    head = f"พบสินค้า <b>{len(rows)}</b> รายการ · พูดราคา {priced} รายการ"
+    if empty:
+        head += (f" · <span class='pd-warn'>ยังไม่มีคลิป {empty} รายการ</span> "
+                 "(เพิ่ม \"จำนวนคลิป\" ในแท็บ ① แล้ววิเคราะห์ใหม่ ถ้าอยากได้ครบทุกสินค้า)")
+    if rest:
+        head += " · คลิปที่ไม่ได้ผูกกับสินค้า: " + ", ".join(esc(project.clip_label(c)) for c in rest)
+    table = ("<table class='pd-table'><thead><tr><th>#</th><th>สินค้า</th><th>ราคาที่พูด</th>"
+             f"<th>ช่วงในวิดีโอ</th><th>คลิปที่ได้</th></tr></thead><tbody>{body}</tbody></table>")
+    foot = "<div class='pd-foot'>Claude สรุปจากบทพูด ตรวจชื่อและราคากับของจริงก่อนโพสต์</div>"
+    return (gr.update(visible=True, label=f"🛍️ สินค้าในวิดีโอนี้ ({len(rows)} รายการ)"),
+            f"<div class='pd-head'>{head}</div>{table}{foot}")
 
 
 def open_project(folder):
@@ -609,6 +645,7 @@ def replace_all(state, table, old, new, remember):
     project.commit(state, state.get("rows"), table, strict=False)
     n = glossary.count(state["clips"], old)
     glossary.fix_clips(state["clips"], {"replace": [[old, new]]})
+    glossary.fix_products(state.get("products"), {"replace": [[old, new]]})
     project.save(state)
     msg = f"แทน <b>{old}</b> → <b>{new}</b> แล้ว {n} จุด" if n else f"ไม่พบคำว่า <b>{old}</b> ในงานนี้"
     return state, _table_value(state), msg + note + "<br>" + UNSURE_KEY, terms, pairs
@@ -1027,6 +1064,17 @@ CSS = """
 ::highlight(ac-unsure) { background-color: rgba(239, 68, 68, .55); color: #fff; }
 .ac-unsure-key { background: rgba(239, 68, 68, .55); color: #fff; padding: 0 5px; border-radius: 4px; }
 #fix-row { align-items: end; }
+.pd-head { margin: 2px 0 8px; }
+.pd-table { width: 100%; border-collapse: collapse; }
+.pd-table th, .pd-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border-color-primary);
+  vertical-align: top; }
+.pd-table td:nth-child(1), .pd-table td:nth-child(4) { white-space: nowrap; }
+.pd-table td:nth-child(3) { white-space: nowrap; font-size: 1.05em; }
+.pd-note, .pd-foot { opacity: .7; font-size: .9em; }
+.pd-none { opacity: .55; }
+.pd-warn { color: #e8590c; font-weight: 600; }
+.pd-clip { display: inline-block; margin: 0 6px 4px 0; padding: 1px 8px; border-radius: 10px;
+  background: var(--background-fill-secondary); border: 1px solid var(--border-color-primary); font-size: .9em; }
 /* style tab: the sub-pages (ซับ / ป้ายฮุก / ...) as large buttons, the one that is open in orange */
 #style-tabs button[role="tab"] { font-size: 16px; font-weight: 600; padding: 10px 18px; margin: 0 8px 8px 0;
   border-radius: 10px; border: 1px solid var(--border-color-primary, #d1d5db); height: auto;
@@ -1058,7 +1106,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     video = gr.File(label="ไฟล์รีวิว (mp4/mov)", file_types=["video"])
                     context = gr.Textbox(label="ข้อมูลสินค้า (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)", lines=2,
                                          placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee")
-                    n_clips = gr.Slider(1, 8, value=4, step=1, label="จำนวนคลิป")
+                    n_clips = gr.Slider(1, 12, value=4, step=1, label="จำนวนคลิป",
+                                        info="ถ่ายหลายสินค้าในคลิปเดียว: ตั้งเท่าจำนวนสินค้า จะได้สินค้าละคลิป")
                     with gr.Row():
                         min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
                         max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
@@ -1082,6 +1131,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
         # ---------------- ② edit subtitles
         with gr.Tab("② แก้ซับ", id="edit") as edit_tab:
+            with gr.Accordion("🛍️ สินค้าในวิดีโอนี้", open=True, visible=False) as prod_acc:
+                prod_html = gr.HTML()
             with gr.Row(equal_height=False):
                 with gr.Column(scale=2, elem_id="src-col", min_width=260):
                     src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=430,
@@ -1299,9 +1350,10 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     mk_sync = dict(fn=marks_view, inputs=[state, table], outputs=mk_data, show_progress="hidden")
     mk_push = dict(fn=None, inputs=[mk_data], outputs=None,
                    js="(d) => { try { window.acMarks = JSON.parse(d || '{}'); } catch (e) { window.acMarks = {}; } }")
+    pd_sync = dict(fn=products_view, inputs=state, outputs=[prod_acc, prod_html], show_progress="hidden")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
-                      show_progress_on=logbox).then(**pv).then(**tl_sync).then(**tl_push)
-    open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pv).then(**tl_sync).then(**tl_push)
+                      show_progress_on=logbox).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push)
+    open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push)
     del_btn.click(delete_project_ui, [proj_dd, del_ok, state], [proj_dd, state, table, logbox],
                   js="(d, c, s) => [d, !!d && confirm('ลบงานนี้ถาวร รวมวิดีโอและคลิปที่เรนเดอร์ไว้ในงานนี้?'), s]")
     demo.load(refresh_projects, None, proj_dd)
@@ -1324,8 +1376,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     edit_tab.select(**mk_sync).then(**mk_push)
     FIX_IO = dict(fn=replace_all, inputs=[state, table, fix_old, fix_new, fix_keep],
                   outputs=[state, table, fix_msg, gloss_terms, gloss_pairs])
-    fix_btn.click(**FIX_IO).then(**pv)
-    fix_new.submit(**FIX_IO).then(**pv)
+    fix_btn.click(**FIX_IO).then(**pd_sync).then(**pv)
+    fix_new.submit(**FIX_IO).then(**pd_sync).then(**pv)
+    edit_tab.select(**pd_sync)
     edit_tab.select(**tl_sync).then(**tl_push)
     tl_go.click(timeline_op, [state, table, sel_row, tl_cmd, syl], [state, table, sel_row, edit_info],
                 js="(s, t, r, c, y) => [s, t, r, window.acTL ? window.acTL.takeCmd() : '[]', y]",

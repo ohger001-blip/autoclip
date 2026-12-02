@@ -11,12 +11,28 @@ TOOL = {
         "type": "object",
         "properties": {
             "product": {"type": "string", "description": "Product name as spoken in the review"},
+            "products": {
+                "type": "array",
+                "description": "EVERY product the reviewer presents in the video, in the order they appear - also the ones that get no clip. One entry per product.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Product name as spoken (brand / model if said), short"},
+                        "price": {"type": "string", "description": "Selling price exactly as spoken, e.g. '12,500 บาท' or '2 ชิ้น 300 บาท'. Empty string when no price was said for this product. Never guess."},
+                        "note": {"type": "string", "description": "One short Thai line: the main selling point or promotion that was spoken, max ~40 chars. Empty if none."},
+                        "first_id": {"type": "integer", "description": "id of the first phrase where the reviewer talks about this product"},
+                        "last_id": {"type": "integer", "description": "id of the last phrase about this product"},
+                    },
+                    "required": ["name", "price", "first_id", "last_id"],
+                },
+            },
             "clips": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
                         "title": {"type": "string", "description": "Short internal name for the clip (Thai)"},
+                        "product": {"type": "string", "description": "Name of the product this clip sells, written exactly as in the products list"},
                         "angle": {"type": "string", "description": "Selling angle, e.g. price, problem-solution, demo, comparison"},
                         "hook_text": {"type": "string", "description": "On-screen hook shown in the first 3 s, max ~30 Thai chars"},
                         "phrases": {
@@ -61,7 +77,13 @@ Rules:
   Thai phrase / breath boundaries, aiming for the requested syllables per line (shorter or longer is fine when the
   meaning needs it). Never split a word, a name, or a number from its unit (990 บาท); keep ending particles
   (ครับ ค่ะ นะ เลย ...) with the words before them; prefer starting a line with connectors (และ แต่ ที่ เพราะ ถ้า).
-- Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists."""
+- Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists.
+- Products: list every product the reviewer presents, in order, with the price exactly as spoken (empty when
+  no price was said). The same product shown twice is one entry. Do not list things that are only mentioned
+  in passing (a competitor, an accessory that is not for sale).
+- When the video presents several products, each clip sells ONE product. Spread the clips over the products:
+  give every product one clip before any product gets a second one; if there are more products than clips,
+  pick the products with the strongest material."""
 
 
 def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syllables=6, glossary_note=""):
@@ -91,7 +113,28 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syll
             c["duration"] = round(sum(by_id[p["id"]]["e"] - by_id[p["id"]]["s"] for p in kept), 1)
             clips.append(c)
     log(f"Claude เลือกได้ {len(clips)} คลิป: " + ", ".join(f"{c['title']} ({c['duration']}s)" for c in clips))
-    return {"product": data.get("product", ""), "clips": clips}
+    products = clean_products(data.get("products"), by_id)
+    if products:
+        log(f"พบสินค้า {len(products)} รายการ: " + ", ".join(
+            p["name"] + (f" ({p['price']})" if p["price"] else "") for p in products))
+    return {"product": data.get("product", ""), "clips": clips, "products": products}
+
+
+def clean_products(raw, by_id):
+    """Claude's product list, checked: [{"name", "price", "note", "first_id", "last_id"}] (ids may be None)."""
+    out = []
+    for p in raw if isinstance(raw, list) else []:
+        if not isinstance(p, dict) or not str(p.get("name") or "").strip():
+            continue
+        a, b = p.get("first_id"), p.get("last_id")
+        a = a if isinstance(a, int) and a in by_id else None
+        b = b if isinstance(b, int) and b in by_id else None
+        a, b = (a if a is not None else b), (b if b is not None else a)
+        if a is not None and by_id[a]["s"] > by_id[b]["s"]:
+            a, b = b, a
+        out.append({"name": str(p["name"]).strip()[:80], "price": str(p.get("price") or "").strip()[:60],
+                    "note": str(p.get("note") or "").strip()[:80], "first_id": a, "last_id": b})
+    return out
 
 
 HOOK_TOOL = {

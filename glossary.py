@@ -80,13 +80,21 @@ def fix_clips(clips, g):
         return t
 
     for c in clips:
-        for key in ("hook_text", "cta_text", "caption", "title", "post_title"):
+        for key in ("hook_text", "cta_text", "caption", "title", "post_title", "product"):
             if c.get(key):
                 c[key] = f(c[key])
         c["keywords"] = [f(k) for k in c.get("keywords", [])]
         for ph in c.get("phrases", []):
             ph["text"] = f(ph.get("text", ""))
     return n
+
+
+def fix_products(products, g):
+    """The same fixes for the product list of a video (names, prices, notes), in place."""
+    for p in products or []:
+        for key in ("name", "price", "note"):
+            if p.get(key):
+                p[key] = fix(p[key], g)
 
 
 def count(clips, word):

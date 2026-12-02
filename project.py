@@ -68,14 +68,14 @@ def _adopt_source(src, folder):
         return src  # e.g. disk full: keep using the uploaded file where it is
 
 
-def new_project(src, context, phrases, clips, product=""):
+def new_project(src, context, phrases, clips, product="", products=None):
     stem = os.path.splitext(os.path.basename(src))[0]
     name = f"{safe_name(stem)}_{time.strftime('%Y%m%d-%H%M%S')}"
     folder = os.path.join(OUT_ROOT, name)
     os.makedirs(folder, exist_ok=True)
     proj = {"v": 1, "name": name, "dir": folder, "src_name": os.path.basename(src), "context": context or "",
             "product": product or "", "created": time.time(), "phrases": phrases, "clips": [], "next_uid": 1,
-            "media": [], "posts": {}}
+            "media": [], "posts": {}, "products": products or []}
     proj["src"] = _adopt_source(src, folder)
     for c in clips:
         add_clip(proj, c)
@@ -168,6 +168,39 @@ def phrase_range(ph, phrases_by_id):
 
 def clip_label(clip):
     return f"{clip.get('uid', '?')}. {clip.get('title', '')}"
+
+
+def _same_name(a, b):
+    a, b = ("".join(str(x or "").lower().split()) for x in (a, b))
+    return bool(a) and a == b
+
+
+def product_rows(proj):
+    """The products of the video with where they are and which clips sell them:
+    [{"n", "name", "price", "note", "s", "e" (seconds or None), "clips": [clip, ...]}], and the clips that
+    belong to no product. A clip goes to the product it names, else to the one most of its phrases lie in."""
+    ids = by_id(proj)
+    rows = []
+    for n, p in enumerate(proj.get("products") or [], 1):
+        a, b = ids.get(p.get("first_id")), ids.get(p.get("last_id"))
+        rows.append({"n": n, "name": p.get("name", ""), "price": p.get("price", ""), "note": p.get("note", ""),
+                     "s": a["s"] if a else None, "e": b["e"] if b else None, "clips": []})
+    rest = []
+    for c in proj.get("clips", []):
+        hit = next((r for r in rows if _same_name(r["name"], c.get("product"))), None)
+        if hit is None:
+            best = 0
+            for r in rows:
+                if r["s"] is None:
+                    continue
+                k = sum(1 for ph in c.get("phrases", [])
+                        if ph.get("id") in ids and r["s"] <= ids[ph["id"]]["s"] < r["e"])
+                if k > best:
+                    best, hit = k, r
+            if hit is not None and best * 2 < len(c.get("phrases", [])):
+                hit = None
+        (hit["clips"] if hit else rest).append(c)
+    return rows, rest
 
 
 def table(proj):

@@ -47,7 +47,8 @@ def analyze(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None):
     if not sel["clips"]:
         raise RuntimeError("Claude ไม่ได้เลือกคลิปใดเลย ลองเปลี่ยนความยาวหรือจำนวนคลิป")
     glossary.fix_clips(sel["clips"], g)
-    proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""))
+    glossary.fix_products(sel.get("products"), g)
+    proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""), sel.get("products"))
     progress(1.0, "วิเคราะห์เสร็จ")
     return proj
 
