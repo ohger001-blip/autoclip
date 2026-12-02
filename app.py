@@ -1921,24 +1921,46 @@ CSS = """
 .copy-btn.copied { background: #1f7a43 !important; border-color: #1f7a43 !important; color: #fff !important; }
 .copy-btn.copy-failed { background: #b45309 !important; border-color: #b45309 !important; color: #fff !important; }
 #profile-row { align-items: end; }
-/* style tab: the sub-pages (ซับ / ป้ายฮุก / ...) as large buttons, the one that is open in orange */
-#style-tabs button[role="tab"] { font-size: 16px; font-weight: 600; padding: 10px 18px; margin: 0 8px 8px 0;
-  border-radius: 10px; border: 1px solid var(--border-color-primary, #d1d5db); height: auto;
-  background: var(--button-secondary-background-fill, #f3f4f6); color: var(--body-text-color, #111); }
-#style-tabs button[role="tab"].selected { background: #f59e0b; border-color: #f59e0b; color: #111; }
-#style-tabs button[role="tab"]::after { display: none; }
+/* The steps ① - ⑥, and the sub-pages of the style tab (ซับ / ป้ายฮุก / ...), as large buttons - the one that is
+   open in orange. Gradio's tab bar is 32px high and cuts off what is taller (the text then sits at the top edge
+   of its button): here the bar grows with its buttons, and in a narrow window they go on to a second row. */
+#main-tabs > .tab-wrapper, #style-tabs > .tab-wrapper { height: auto !important; align-items: flex-start;
+  padding-bottom: 4px; }
+#main-tabs > .tab-wrapper > .tab-container:not(.visually-hidden),
+#style-tabs > .tab-wrapper > .tab-container:not(.visually-hidden) { height: auto !important;
+  overflow: visible !important; flex-wrap: wrap; gap: 10px; padding: 3px 2px 6px; }
+#main-tabs > .tab-wrapper > .tab-container::after, #style-tabs > .tab-wrapper > .tab-container::after { display: none; }
+/* Gradio moves the tabs that do not fit on one row into a "..." menu, and finds out which on a hidden copy of
+   them. No step is to be tucked away where it is not seen: the copy gets no width, so all of them always "fit". */
+#main-tabs > .tab-wrapper > .tab-container.visually-hidden > button,
+#style-tabs > .tab-wrapper > .tab-container.visually-hidden > button { width: 0 !important;
+  min-width: 0 !important; padding: 0 !important; border: 0 !important; }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"] { font-size: 18px; padding: 11px 22px;
+  min-height: 52px; }
+#style-tabs > .tab-wrapper > .tab-container > button[role="tab"] { font-size: 16px; padding: 9px 18px;
+  min-height: 46px; }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"],
+#style-tabs > .tab-wrapper > .tab-container > button[role="tab"] { font-weight: 600; line-height: 1.5;
+  height: auto; margin: 0; border-radius: 12px; white-space: nowrap;
+  border: 1px solid var(--border-color-primary, #d1d5db); box-shadow: 0 1px 2px rgba(0, 0, 0, .2);
+  background: var(--button-secondary-background-fill, #f3f4f6); color: var(--body-text-color, #111);
+  transition: background-color .12s, border-color .12s, box-shadow .12s; }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"]:hover,
+#style-tabs > .tab-wrapper > .tab-container > button[role="tab"]:hover { border-color: #f59e0b;
+  background: var(--button-secondary-background-fill-hover, #e5e7eb); }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"]:focus-visible,
+#style-tabs > .tab-wrapper > .tab-container > button[role="tab"]:focus-visible {
+  outline: 3px solid rgba(245, 158, 11, .6); outline-offset: 2px; }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"].selected,
+#style-tabs > .tab-wrapper > .tab-container > button[role="tab"].selected { background: #f59e0b;
+  border-color: #f59e0b; color: #111; box-shadow: 0 2px 8px rgba(245, 158, 11, .35); }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"]::after,
+#style-tabs > .tab-wrapper > .tab-container > button[role="tab"]::after { display: none; }
 .sec-head { margin: 10px 0 -4px !important; }
 .sec-head h4 { margin: 0; padding: 2px 10px; border-left: 4px solid #f59e0b; font-size: 15px; }
 /* ---- for people who are not at home on a computer: large, plain, one thing to do at a time */
 footer { display: none !important; }   /* "Use via API", "Built with Gradio": nothing a seller needs */
-/* the steps ① - ⑥ as large buttons, the one that is open in orange */
-#main-tabs > .tab-wrapper > .tab-container > button[role="tab"] { font-size: 17px; font-weight: 600;
-  padding: 10px 18px; margin: 0 8px 8px 0; border-radius: 10px; height: auto;
-  border: 1px solid var(--border-color-primary, #d1d5db);
-  background: var(--button-secondary-background-fill, #f3f4f6); color: var(--body-text-color, #111); }
-#main-tabs > .tab-wrapper > .tab-container > button[role="tab"].selected { background: #f59e0b;
-  border-color: #f59e0b; color: #111; }
-#main-tabs > .tab-wrapper > .tab-container > button[role="tab"]::after { display: none; }
+/* (the steps ① - ⑥ as large buttons: see the tab bars above) */
 /* what to do on this page, in one line - and the way on to the next step */
 .step-row { align-items: stretch; margin-bottom: 4px; }
 /* Gradio puts a component's class on its outer box and on its text: the look belongs to the text alone (a note
