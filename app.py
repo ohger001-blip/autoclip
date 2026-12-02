@@ -47,6 +47,7 @@ import project  # noqa: E402
 import timeline  # noqa: E402
 import sfx as sfxlib  # noqa: E402
 import shots  # noqa: E402
+import view  # noqa: E402
 from config import (FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, delete_profile,  # noqa: E402
                     load_profiles, save_profile, save_settings)
 from highlight import pick_shots, product_clips, propose_hooks, select_clips  # noqa: E402
@@ -263,7 +264,7 @@ def _media_view(proj):
 
 def _loaded(proj, msg):
     """Outputs after a project was created or opened (order = LOAD_OUTS)."""
-    src = proj["src"] if os.path.isfile(proj.get("src") or "") else None
+    src = view.shown(proj)  # its small copy for watching, when the page cannot play the video itself
     return (msg, _table_value(proj), proj, gr.Tabs(selected="edit"), src,
             gr.update(choices=_phrase_choices(proj), value=None), None, _describe(proj, None),
             proj.get("context", ""), gr.update(choices=project.list_projects(), value=proj["dir"]),
@@ -308,8 +309,19 @@ def _follow(state, ci):
 
 
 # ---------------------------------------------------------------- ① analyze / open
+def show_upload(video, state):
+    """A video that was just put in shows in tab ② at once - when the page can play it as it is. One that it
+    cannot play (most phone videos) would be converted whole right now, taking the processor from the analysis:
+    that one appears with its work, as the small copy made for watching."""
+    if state:
+        return gr.update()
+    src = _path(video)
+    return src if src and view.plays_as_is(src) else None
+
+
 def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()):
     logs = []
+    early = None
 
     def log(msg):
         logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
@@ -330,6 +342,7 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         min_s, max_s = max_s, min_s
     try:
         g = glossary.load()
+        early = view.Early(src)  # the copy for watching in tab ②: made meanwhile, so nothing waits for it later
         log("1/2 ถอดเสียงภาษาไทย…")
         yield idle()
         words = transcribe(src, os.path.join(APP_DIR, "cache"), CFG["whisper_model"],
@@ -358,6 +371,10 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
                                    sel.get("products"))
         if timeline.ensure_onsets(proj):  # where the voice really starts in each phrase (cuts begin there)
             project.save(proj)
+        if early.running():
+            progress(0.98, desc="เตรียมวิดีโอสำหรับดูในแท็บ ②…")
+        early.give(proj)
+        early = None
         progress(1.0, desc="เสร็จ")
         if len(proj.get("products") or []) > 1:
             log(f"พบสินค้า {len(proj['products'])} รายการ → ด้านบนของแท็บ ② เลือกได้ว่าจะซอยเป็นสินค้าละคลิปไหม "
@@ -368,6 +385,9 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         log(f"ผิดพลาด: {e}")
         log(traceback.format_exc()[-1500:])
         yield idle()
+    finally:
+        if early is not None:  # no work came of it
+            early.drop()
 
 
 def _mmss(t):
@@ -644,7 +664,7 @@ def shot_from_video(state, pid, t):
     return (state, *products_view(state, pid))
 
 
-def open_project(folder):
+def open_project(folder, progress=gr.Progress()):
     if not folder:
         raise gr.Error("เลือกงานในรายการก่อน")
     try:
@@ -659,6 +679,9 @@ def open_project(folder):
     msg = f"เปิดงาน {proj.get('src_name', proj['name'])} แล้ว ({len(proj['clips'])} คลิป)"
     if not os.path.isfile(proj.get("src") or ""):
         msg += "\n⚠ ไม่พบไฟล์วิดีโอต้นฉบับของงานนี้ จึงแก้ซับได้แต่เรนเดอร์ไม่ได้"
+    elif view.needed(proj):  # a phone video the page cannot play, analysed before v1.23: its copy is made now, once
+        progress(0.5, desc="เตรียมวิดีโอสำหรับดู (เฉพาะครั้งแรกที่เปิดงานนี้)…")
+        view.ensure(proj)
     return _loaded(proj, msg)
 
 
@@ -1982,7 +2005,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
                       show_progress_on=logbox).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push).then(
         auto_shots, [state, prod_dd], [state, *PD_OUTS], show_progress_on=prod_gal)
-    open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push)
+    open_btn.click(open_project, proj_dd, LOAD_OUTS, show_progress_on=logbox).then(**pd_sync).then(**pv).then(
+        **tl_sync).then(**tl_push)
     del_btn.click(delete_project_ui, [proj_dd, del_ok, state], [proj_dd, state, table, logbox],
                   js="(d, c, s) => [d, !!d && confirm('ลบงานนี้ถาวร รวมวิดีโอและคลิปที่เรนเดอร์ไว้ในงานนี้?'), s]"
                   ).then(**pd_sync)
@@ -1994,7 +2018,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     inbox_refresh.click(**inbox_list)
     inbox_dd.focus(**inbox_list)
     inbox_use.click(use_inbox, inbox_dd, video)
-    video.change(lambda v, st: gr.update() if st else _path(v), [video, state], src_video, show_progress="hidden")
+    video.change(show_upload, [video, state], src_video, show_progress="hidden")
     video.change(**pv)
 
     # ---- ② edit
@@ -2122,6 +2146,7 @@ def _clean_uploads(max_age_h=36):
 
 if __name__ == "__main__":
     _clean_uploads()
+    view.sweep()
     phone.autostart()
     watch.autostart()
     if CFG.get("whisper_preload", True):  # the speech model loads while the page opens, not when an analysis starts

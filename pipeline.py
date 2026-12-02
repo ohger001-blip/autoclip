@@ -53,6 +53,9 @@ def analyze(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None):
 
     if timeline.ensure_onsets(proj):  # where the voice really starts in each phrase
         project.save(proj)
+    import view
+
+    view.ensure(proj)  # the small copy for watching: opening this work on the computer shows its video at once
     progress(1.0, "วิเคราะห์เสร็จ")
     return proj
 
