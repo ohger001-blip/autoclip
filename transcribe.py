@@ -7,6 +7,7 @@ import os
 import re
 import site
 import subprocess
+import threading
 
 import numpy as np
 
@@ -51,18 +52,62 @@ def load_audio(path, sr=16000):
     return np.frombuffer(r.stdout, np.int16).astype(np.float32) / 32768.0
 
 
-_MODELS = {}  # keep the loaded model in memory between runs
+_MODELS = {}  # the loaded model stays in memory for as long as the program runs
+_LOAD_LOCK = threading.Lock()
+
+
+def model_on_disk(model_size):
+    """True when the Whisper model is on this computer already, so nothing has to be downloaded."""
+    if os.path.isdir(str(model_size)):
+        return True
+    try:
+        from faster_whisper.utils import download_model
+
+        download_model(model_size, local_files_only=True)
+        return True
+    except Exception:
+        return False
+
+
+def _model(model_size, device, compute, log=print, progress=None):
+    """The model, loaded into memory once per program run. A second caller waits for a load that is going on
+    (the one started when the program opens, see preload) instead of loading the model again."""
+    key = (model_size, device, compute)
+    if key not in _MODELS:
+        if progress:
+            where = "การ์ดจอ" if device == "cuda" else "CPU"
+            progress(0.02, f"เตรียมโมเดลถอดเสียง ({where}) — ไฟล์อยู่ในเครื่องแล้ว ไม่ได้ดาวน์โหลดใหม่ รอสักครู่"
+                     if model_on_disk(model_size) else
+                     "ดาวน์โหลดโมเดลถอดเสียง Whisper ~3 GB — ครั้งแรกครั้งเดียว อาจนานหลายนาที")
+        with _LOAD_LOCK:
+            if key not in _MODELS:
+                from faster_whisper import WhisperModel
+
+                log(f"โหลดโมเดล Whisper {model_size} ({device})…")
+                _MODELS[key] = WhisperModel(model_size, device=device, compute_type=compute)
+    return _MODELS[key]
+
+
+def preload(model_size, log=print):
+    """Load the model in the background while the program starts, so the first analysis does not wait for it.
+    Only when the model is on disk already: the first download stays where the user sees it, in the analysis."""
+    def work():
+        try:
+            if not model_on_disk(model_size):
+                return
+            _add_cuda_dlls()
+            _model(model_size, "cuda", "float16", log)
+            log("โมเดลถอดเสียงพร้อมใช้แล้ว")
+        except Exception as e:  # e.g. no usable GPU: the analysis sorts that out itself (it falls back to the CPU)
+            log(f"โหลดโมเดลถอดเสียงรอไว้ไม่ได้ ({str(e)[:120]}) จะโหลดตอนวิเคราะห์แทน")
+
+    t = threading.Thread(target=work, name="whisper-preload", daemon=True)
+    t.start()
+    return t
 
 
 def _run(audio, model_size, device, compute, prompt, log, progress):
-    from faster_whisper import WhisperModel
-
-    key = (model_size, device, compute)
-    if key not in _MODELS:
-        progress(0.02, f"โหลดโมเดล Whisper ({device}) — ครั้งแรกต้องดาวน์โหลด ~3 GB อาจนานหลายนาที")
-        log(f"โหลดโมเดล Whisper {model_size} ({device})…")
-        _MODELS[key] = WhisperModel(model_size, device=device, compute_type=compute)
-    model = _MODELS[key]
+    model = _model(model_size, device, compute, log, progress)
     progress(0.04, "เริ่มถอดเสียง…")
     segments, info = model.transcribe(
         audio,

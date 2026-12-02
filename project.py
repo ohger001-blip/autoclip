@@ -515,6 +515,11 @@ def clip_file(proj, clip):
     return os.path.join(proj["dir"], f"clip{int(clip['uid']):02d}.mp4")
 
 
+def long_file(proj):
+    """Absolute path of the long video made of several clips (whether or not it exists yet)."""
+    return os.path.join(proj["dir"], "long.mp4")
+
+
 def rendered(proj):
     """[(clip, path)] for clips whose rendered file exists."""
     out = []

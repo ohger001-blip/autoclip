@@ -49,6 +49,10 @@ def analyze(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None):
     glossary.fix_clips(sel["clips"], g)
     glossary.fix_products(sel.get("products"), g)
     proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""), sel.get("products"))
+    import timeline
+
+    if timeline.ensure_onsets(proj):  # where the voice really starts in each phrase
+        project.save(proj)
     progress(1.0, "วิเคราะห์เสร็จ")
     return proj
 
@@ -58,6 +62,10 @@ def render_all(proj, cfg, log=print, progress=None):
     from render import render_clip
     from sfx import ensure_sfx
 
+    import timeline
+
+    if timeline.ensure_onsets(proj):  # work from before v1.21: measured now
+        project.save(proj)
     style = {k: cfg.get(k) for k in STYLE_KEYS}
     ids, media = project.by_id(proj), project.media_for_render(proj)
     sfx = ensure_sfx(os.path.join(APP_DIR, "sfx"), log)

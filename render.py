@@ -109,6 +109,8 @@ def plan_clip(clip, by_id, cfg):
             start, end = max(0.0, float(ph["s"])), float(ph["e"])
         else:
             start, end = max(0.0, p["s"] - 0.05), p["e"] + 0.10
+            if cfg.get("trim_mouth", True) and start < p.get("on", 0.0) < end:
+                start = p["on"]  # the voice starts later than Whisper says: no smack, breath or dead air before it
         words = p["words"] if p else []
         # "contiguous" = the speech simply goes on: the next transcript phrase, or the second half of a row that
         # was split on the timeline. No change of framing and no cut sound there.
@@ -786,6 +788,55 @@ def render_clip(src, clip, by_id, out_path, work_dir, cfg, sfx, music=None,
     r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise RuntimeError("ffmpeg error:\n" + r.stderr[-2000:])
+    return total
+
+
+def render_long(src, clips, by_id, out_path, work_dir, cfg, sfx, music=None, subtitles=True, use_sfx=True,
+                zoom=True, log=print, media=None, progress=None):
+    """Several clips as ONE long video, in the order given.
+
+    Every clip is rendered as a part of its own - so its hook label opens it and tells which product comes now -
+    and the parts are joined. The CTA label and its sound come once, at the very end; music, if any, runs through
+    the whole video (lowered while somebody speaks). progress(i, n) is called before part i and once with (n, n)
+    when the joining starts. Returns the length in seconds.
+    """
+    progress = progress or (lambda i, n: None)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    os.makedirs(work_dir, exist_ok=True)
+    n = len(clips)
+    parts, total = [], 0.0
+    try:
+        for i, clip in enumerate(clips):
+            progress(i, n)
+            part_cfg = cfg if i == n - 1 else {**cfg, "cta_enabled": False}
+            part = os.path.join(work_dir, f"part{i:02d}.mp4")
+            total += render_clip(src, clip, by_id, part, os.path.join(work_dir, f"p{i:02d}"), part_cfg, sfx, None,
+                                 subtitles, use_sfx, zoom, log, media)
+            parts.append(part)
+        progress(n, n)
+        fps = cfg["fps"]
+        args = []
+        for part in parts:
+            args += ["-i", os.path.abspath(part)]
+        fl = ["".join(f"[{i}:v][{i}:a]" for i in range(n)) + f"concat=n={n}:v=1:a=1[vout][ac]"]
+        if music:
+            args += ["-stream_loop", "-1", "-i", os.path.abspath(music)]
+            fl += ["[ac]asplit=2[voice][sc]",
+                   f"[{n}:a]aresample=48000,aformat=channel_layouts=stereo,volume={cfg['music_volume']},"
+                   f"atrim=0:{total:.3f}[mus]",
+                   "[mus][sc]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=400[mduck]",
+                   "[voice][mduck]amix=inputs=2:normalize=0:duration=first,"
+                   f"loudnorm=I={cfg['loudness_lufs']}:TP=-1.5:LRA=11,aresample=48000[aout]"]
+        else:
+            fl.append("[ac]aresample=48000[aout]")
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args, "-filter_complex", ";".join(fl),
+               "-map", "[vout]", "-map", "[aout]", *_encoder(), "-r", str(fps), "-g", str(int(fps) * 2),
+               "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", os.path.abspath(out_path)]
+        r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError("ffmpeg error:\n" + r.stderr[-2000:])
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
     return total
 
 

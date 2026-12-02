@@ -11,6 +11,9 @@ _save_lock = threading.Lock()
 DEFAULTS = {
     # Speech-to-text (faster-whisper)
     "whisper_model": "large-v3",
+    # Load the speech model while the program starts (it then holds about 3 GB of graphics memory all the time);
+    # False = load it when the first analysis starts, as before
+    "whisper_preload": True,
     # Claude model used to pick highlights + fix subtitle text
     "claude_model": "claude-sonnet-5-5",
     # Output
@@ -68,6 +71,9 @@ DEFAULTS = {
     # Filler words cut out of the sound even if Claude kept them. เออ / อ่า / อ้า are also real words: those are
     # cut only where the subtitle text no longer has them (see render.find_fillers).
     "fillers": ["เอ่อ", "อ่า", "อืม", "อึม", "เอิ่ม", "อ้า", "เออ"],
+    # Cut every phrase from where the voice really starts: the smack of the lips, the breath or the dead air
+    # before the first word is left out (measured from the sound, see timeline.ensure_onsets). False = as before
+    "trim_mouth": True,
     # Tab ②: words the speech-to-text gave a lower probability than this get a red background (0 = never)
     "unsure_below": 0.6,
 }
@@ -195,7 +201,14 @@ def _write_profiles(data):
     tmp = PROFILES + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, PROFILES)
+    for _ in range(8):
+        try:
+            os.replace(tmp, PROFILES)
+            return
+        except PermissionError:  # Windows: something else is reading the file this instant
+            time.sleep(0.05)
+    shutil.copyfile(tmp, PROFILES)
+    os.remove(tmp)
 
 
 def save_profile(name, style):

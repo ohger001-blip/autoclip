@@ -43,9 +43,9 @@ from config import (FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, d
                     load_profiles, save_profile, save_settings)
 from highlight import pick_shots, product_clips, propose_hooks, select_clips  # noqa: E402
 from pipeline import sig as _sig  # noqa: E402
-from render import preview_clip, render_clip, smart_split  # noqa: E402
+from render import preview_clip, render_clip, render_long, smart_split  # noqa: E402
 from sfx import ensure_sfx  # noqa: E402
-from transcribe import build_phrases, transcribe, unsure_in  # noqa: E402
+from transcribe import build_phrases, preload as preload_whisper, transcribe, unsure_in  # noqa: E402
 
 NCOL = 5  # table columns: clip, kind, time, text, insert number
 HEADERS = project.HEADERS[:NCOL]
@@ -151,14 +151,23 @@ def apply_label_template(name, prefix):
 
 
 # ---------------------------------------------------------------- style profiles
+def _free_profile_name(have):
+    n = 1
+    while f"โปรไฟล์ {n}" in have:
+        n += 1
+    return f"โปรไฟล์ {n}"
+
+
 def profile_save(name, picked, *vals):
-    """Keep the look as it is set right now under a name of its own (a look to come back to later)."""
-    name = " ".join((name or "").split())[:40] or (picked or "")
-    if not name:
-        raise gr.Error("ตั้งชื่อโปรไฟล์ก่อน (หรือเลือกโปรไฟล์เดิมเพื่อบันทึกทับ)")
+    """Keep the look as it is set right now under a name of its own (a look to come back to later).
+    No name typed: the profile picked in the list is replaced; nothing picked either: it is given a name."""
     try:
+        have = load_profiles()
+        name = (" ".join((name or "").split())[:40] or (picked if picked in have else "")
+                or _free_profile_name(have))
         save_profile(name, _style(*vals))
     except Exception as e:
+        print(f"[AutoClip] บันทึกโปรไฟล์ไม่ได้:\n{traceback.format_exc()[-1200:]}")
         raise gr.Error(f"บันทึกโปรไฟล์ไม่ได้: {str(e)[:200]}")
     gr.Info(f"บันทึกโปรไฟล์ “{name}” แล้ว")
     return gr.update(choices=list(load_profiles()), value=name), ""
@@ -339,6 +348,8 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         progress(0.97, desc="บันทึกงาน…")
         proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""),
                                    sel.get("products"))
+        if timeline.ensure_onsets(proj):  # where the voice really starts in each phrase (cuts begin there)
+            project.save(proj)
         progress(1.0, desc="เสร็จ")
         if len(proj.get("products") or []) > 1:
             log(f"พบสินค้า {len(proj['products'])} รายการ → ด้านบนของแท็บ ② เลือกได้ว่าจะซอยเป็นสินค้าละคลิปไหม "
@@ -628,6 +639,11 @@ def open_project(folder):
         proj = project.load(folder)
     except Exception as e:
         raise gr.Error(f"เปิดงานไม่ได้: {str(e)[:200]}")
+    try:
+        if timeline.ensure_onsets(proj):  # work from before v1.21: measured now, used when it is rendered again
+            project.save(proj)
+    except Exception as e:
+        print(f"[AutoClip] วัดจุดเริ่มเสียงพูดไม่ได้: {str(e)[:200]}")
     msg = f"เปิดงาน {proj.get('src_name', proj['name'])} แล้ว ({len(proj['clips'])} คลิป)"
     if not os.path.isfile(proj.get("src") or ""):
         msg += "\n⚠ ไม่พบไฟล์วิดีโอต้นฉบับของงานนี้ จึงแก้ซับได้แต่เรนเดอร์ไม่ได้"
@@ -712,6 +728,7 @@ def timeline_view(state, table, sel_row, sent):
     ci, kind, pi = (rows[sel_row] if sel_row is not None and 0 <= sel_row < len(rows)
                     else (project.only_index(state) or 0, None, None))
     try:
+        timeline.ensure_onsets(state)
         data = timeline.view(state, min(ci, len(state["clips"]) - 1), CFG, pi if kind == "sub" else None,
                              with_wave=sent != state["name"])
     except Exception as e:
@@ -1052,6 +1069,17 @@ def _render_views(proj):
             files.append(txt)
         notes.append(f"**คลิป {project.clip_label(clip)}** · {dur:.0f} วิ · มุมขาย: {clip.get('angle', '-')} · "
                      f"ไฟล์ `{os.path.basename(path)}`\n\n{project.post_text(clip)}")
+    lg, path = proj.get("long"), project.long_file(proj)
+    if lg and os.path.isfile(path):  # the long video made of several clips comes last
+        n, dur = len(lg.get("uids") or []), lg.get("dur", 0)
+        gallery.append((path, f"คลิปยาว รวม {n} คลิป ({_mmss(dur)})"))
+        files.append(path)
+        txt, text = path[:-4] + ".txt", ""
+        if os.path.isfile(txt):
+            files.append(txt)
+            with open(txt, encoding="utf-8") as f:
+                text = f.read().strip()
+        notes.append(f"**คลิปยาว รวม {n} คลิป** · ยาว {_mmss(dur)} · ไฟล์ `{os.path.basename(path)}`\n\n{text}")
     return gallery, files, "\n\n---\n\n".join(notes)
 
 
@@ -1098,6 +1126,7 @@ def render_sel(state, table, picks, cta_all, music, subtitles, use_sfx, zoom, *s
         log(str(e))
         yield out()
         return
+    timeline.ensure_onsets(state)
     project.save(state)
     todo = [c for c in state["clips"] if c["uid"] in set(picks or [])]
     if not todo:
@@ -1141,6 +1170,96 @@ def render_sel(state, table, picks, cta_all, music, subtitles, use_sfx, zoom, *s
         log(traceback.format_exc()[-1500:])
     _, pick, *_ = refresh_render(state, None, *style_vals)
     yield out(pick)
+
+
+def _long_text(state, clips):
+    """What to post with the long video: the list of all products when the work has one, else the clips' titles."""
+    if state.get("products"):
+        return shots.all_post(state)
+    tags = []
+    for c in clips:
+        for h in c.get("hashtags") or []:
+            h = h if str(h).startswith("#") else f"#{h}"
+            if h not in tags:
+                tags.append(h)
+    lines = [str(c.get("post_title") or c.get("title") or "").strip() for c in clips]
+    return "\n".join(x for x in lines if x) + ("\n\n" + " ".join(tags[:8]) if tags else "")
+
+
+def render_long_ui(state, table, picks, cta_all, music, subtitles, use_sfx, zoom, *style_vals,
+                   progress=gr.Progress()):
+    """Tab ④: the ticked clips (every clip when fewer than two are ticked) as ONE long video, in the order they
+    come in the source video. The short clips and their files are left as they are."""
+    logs = []
+
+    def log(msg):
+        logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def out():
+        g, f, n = _render_views(state) if state else ([], [], "")
+        return "\n".join(logs), state, gr.update(), g, f, n
+
+    if not state:
+        log(NO_PROJECT)
+        yield out()
+        return
+    style = _style(*style_vals)
+    save_settings(style)
+    cfg = {**CFG, **style}
+    try:
+        project.commit(state, state.get("rows"), table, strict=True)
+    except ValueError as e:
+        log(str(e))
+        yield out()
+        return
+    timeline.ensure_onsets(state)
+    project.save(state)
+    picks = set(picks or [])
+    chosen = [c for c in state["clips"] if c["uid"] in picks]
+    if len(chosen) < 2:
+        chosen = list(state["clips"])
+    if len(chosen) < 2:
+        log("งานนี้มีคลิปเดียว จึงไม่มีอะไรให้รวม")
+        yield out()
+        return
+    if not os.path.isfile(state.get("src") or ""):
+        log("ไม่พบไฟล์วิดีโอต้นฉบับของงานนี้ จึงเรนเดอร์ไม่ได้")
+        yield out()
+        return
+    ids = project.by_id(state)
+    chosen.sort(key=lambda c: min((project.phrase_range(ph, ids)[0] for ph in c["phrases"]), default=0.0))
+    jobs = [dict(c) for c in chosen]
+    if (cta_all or "").strip():
+        jobs[-1]["cta_text"] = cta_all.strip()
+    log(f"รวม {len(jobs)} คลิปเป็นคลิปยาว เรียงตามลำดับในวิดีโอต้นฉบับ: "
+        + " → ".join(project.clip_label(c) for c in chosen))
+    yield out()
+
+    def step(i, n):
+        progress(i / (n + 1), desc=f"คลิปยาว: เรนเดอร์ส่วนที่ {i + 1}/{n}" if i < n else "คลิปยาว: ต่อทุกส่วนเข้าด้วยกัน…")
+
+    path = project.long_file(state)
+    try:
+        dur = render_long(state["src"], jobs, ids, path, os.path.join(state["dir"], "_long"), cfg,
+                          ensure_sfx(SFX_DIR, log), _path(music), subtitles, use_sfx, zoom, log,
+                          project.media_for_render(state), step)
+    except Exception as e:
+        log(f"ทำคลิปยาวไม่สำเร็จ: {str(e)[:600]}")
+        yield out()
+        return
+    with open(path[:-4] + ".txt", "w", encoding="utf-8") as f:
+        f.write(_long_text(state, chosen) + "\n")
+    state["long"] = {"uids": [c["uid"] for c in chosen], "dur": round(dur, 2), "at": time.time()}
+    project.save(state)
+    log(f"✓ คลิปยาวเสร็จ (ยาว {_mmss(dur)}) → {os.path.basename(path)} · คลิปสั้นเดิมไม่ถูกแตะ")
+    yield out()
+
+
+def set_mouth(on):
+    """Tab ④: cut every phrase from where the voice really starts (no smack, breath or dead air before the first
+    word) - or as Whisper timed it. Kept as a setting, so the timeline and jobs from the phone follow it too."""
+    CFG["trim_mouth"] = bool(on)
+    save_settings({"trim_mouth": bool(on)})
 
 
 def open_folder(state):
@@ -1556,8 +1675,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                   with gr.Row(equal_height=True, elem_id="profile-row"):
                       profile_dd = gr.Dropdown(list(load_profiles()), value=None, scale=4,
                                                label="โปรไฟล์สไตล์ที่บันทึกไว้")
-                      profile_name = gr.Textbox(label="ชื่อโปรไฟล์ใหม่", scale=4, lines=1, max_lines=1,
-                                                placeholder="เว้นว่าง = บันทึกทับโปรไฟล์ที่เลือก")
+                      profile_name = gr.Textbox(label="ชื่อโปรไฟล์ใหม่ (ไม่ใส่ก็ได้)", scale=4, lines=1, max_lines=1,
+                                                placeholder="ไม่ใส่ = ทับโปรไฟล์ที่เลือก หรือระบบตั้งชื่อให้")
                       profile_save_btn = gr.Button("💾 บันทึกสไตล์ตอนนี้", variant="primary", scale=2, min_width=150)
                       profile_del_btn = gr.Button("ลบ", variant="stop", scale=1, min_width=60)
                   gr.Markdown("ปรับแล้วบันทึกให้เองทันที · งานที่ส่งมาจากมือถือ (แท็บ ⑥) ก็เรนเดอร์ด้วยสไตล์ชุดนี้ · "
@@ -1649,9 +1768,16 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                         subtitles = gr.Checkbox(value=True, label="ซับ")
                         use_sfx = gr.Checkbox(value=True, label="เสียงเอฟเฟค")
                         zoom = gr.Checkbox(value=True, label="ซูม")
+                        mouth = gr.Checkbox(value=bool(CFG.get("trim_mouth", True)), label="ตัดเสียงปาก")
                     with gr.Row():
                         render_btn = gr.Button("เรนเดอร์คลิปที่เลือก", variant="primary", size="lg", scale=3)
                         folder_btn = gr.Button("เปิดโฟลเดอร์งาน", scale=1)
+                    long_btn = gr.Button("🎞️ เรนเดอร์รวมเป็นคลิปยาว")
+                    gr.Markdown("**คลิปยาว** = คลิปที่ติ๊กไว้ต่อกันเป็นไฟล์เดียว `long.mp4` เรียงตามลำดับในวิดีโอต้นฉบับ "
+                                "(ติ๊กไม่ถึง 2 คลิป = รวมทุกคลิป) · ป้ายฮุกขึ้นตอนเริ่มแต่ละคลิป ป้าย CTA ขึ้นครั้งเดียว"
+                                "ตอนท้าย · คลิปสั้นเดิมไม่ถูกแตะ\n\n**ตัดเสียงปาก** = เริ่มแต่ละท่อนตรงที่เสียงพูดเริ่มจริง "
+                                "เสียงจ๊อบแจ๊บ ลมหายใจ และช่วงเงียบก่อนคำแรกจึงหายไป (คลิปสั้นลงเล็กน้อย · "
+                                "ฟังผลได้ที่ปุ่ม ▶ เล่นตามที่ตัด ในแท็บ ②)", elem_classes="pd-foot")
                     render_log = gr.Textbox(label="สถานะ", lines=8, max_lines=16, autoscroll=True)
                 with gr.Column(scale=3):
                     gallery = gr.Gallery(label="คลิปที่ได้", columns=3, height=620, object_fit="contain")
@@ -1770,6 +1896,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     # profiles: the whole look under a name; picking one fills every control, then it is the look in use
     profile_dd.input(profile_apply, profile_dd, style_inputs).then(**pv).then(**keep)
     profile_save_btn.click(profile_save, [profile_name, profile_dd, *style_inputs], [profile_dd, profile_name])
+    profile_name.submit(profile_save, [profile_name, profile_dd, *style_inputs], [profile_dd, profile_name])
     profile_del_btn.click(profile_delete, [profile_dd, del_ok], profile_dd,
                           js="(n, c) => [n, !!n && confirm('ลบโปรไฟล์ \"' + n + '\" ?')]")
     profile_dd.focus(profile_list, None, profile_dd, show_progress="hidden")
@@ -1793,6 +1920,10 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                       show_progress="hidden")
     render_btn.click(render_sel, [state, table, render_pick, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
                      [render_log, state, render_pick, gallery, files, notes], show_progress_on=render_log)
+    mouth.input(set_mouth, mouth, None, show_progress="hidden").then(**tl_sync).then(**tl_push)
+    long_btn.click(render_long_ui,
+                   [state, table, render_pick, cta_all, music, subtitles, use_sfx, zoom, *style_inputs],
+                   [render_log, state, render_pick, gallery, files, notes], show_progress_on=render_log)
     folder_btn.click(open_folder, state, None)
 
     # ---- ⑤ post, ⑥ phone
@@ -1825,5 +1956,7 @@ if __name__ == "__main__":
     _clean_uploads()
     phone.autostart()
     watch.autostart()
+    if CFG.get("whisper_preload", True):  # the speech model loads while the page opens, not when an analysis starts
+        preload_whisper(CFG["whisper_model"], lambda m: print(f"[AutoClip] {m}", flush=True))
     demo.queue().launch(inbrowser=not RESTARTED, server_port=7860, css=CSS, head=HEAD,
                         allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])
