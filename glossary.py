@@ -90,9 +90,9 @@ def fix_clips(clips, g):
 
 
 def fix_products(products, g):
-    """The same fixes for the product list of a video (names, prices, notes, post texts), in place."""
+    """The same fixes for the product list of a video (names, prices, notes, flaws, post texts), in place."""
     for p in products or []:
-        for key in ("name", "price", "note", "post", "post_text"):
+        for key in ("name", "price", "note", "flaws", "post", "post_text"):
             if p.get(key):
                 p[key] = fix(p[key], g)
 
@@ -107,7 +107,8 @@ def count_all(clips, products, word):
         n["labels"] += sum(str(t or "").count(word) for t in [c.get("hook_text"), c.get("cta_text"), *c.get("keywords", [])])
         n["posts"] += sum(str(c.get(k) or "").count(word) for k in ("caption", "title", "post_title"))
     for p in products or []:
-        n["products"] += sum(str(p.get(k) or "").count(word) for k in ("name", "price", "note", "post", "post_text"))
+        n["products"] += sum(str(p.get(k) or "").count(word)
+                             for k in ("name", "price", "note", "flaws", "post", "post_text"))
     return n
 
 

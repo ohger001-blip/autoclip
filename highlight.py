@@ -20,6 +20,7 @@ TOOL = {
                         "name": {"type": "string", "description": "Product name as spoken (brand / model if said), short"},
                         "price": {"type": "string", "description": "Selling price exactly as spoken, e.g. '12,500 บาท' or '2 ชิ้น 300 บาท'. Empty string when no price was said for this product. Never guess."},
                         "note": {"type": "string", "description": "One short Thai line: the main selling point or promotion that was spoken, max ~40 chars. Empty if none."},
+                        "flaws": {"type": "string", "description": "One short Thai line: defects, damage or wear of this very item that the reviewer mentioned (scratches, dents, missing parts, repairs, how used it is), max ~60 chars. Empty string when none was mentioned. Never guess."},
                         "post": {"type": "string", "description": "Ready-to-post Thai social media text for this product alone, 2-4 short lines: what it is, the selling points that were spoken, and the price exactly as spoken (leave the price out when none was said). Friendly tone, 1-3 emoji allowed, no hashtags. Never invent facts."},
                         "hashtags": {"type": "array", "items": {"type": "string"}, "description": "3-5 hashtags for this product"},
                         "first_id": {"type": "integer", "description": "id of the first phrase where the reviewer talks about this product"},
@@ -82,7 +83,9 @@ Rules:
 - Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists.
 - Products: list every product the reviewer presents, in order, with the price exactly as spoken (empty when
   no price was said). The same product shown twice is one entry. Do not list things that are only mentioned
-  in passing (a competitor, an accessory that is not for sale).
+  in passing (a competitor, an accessory that is not for sale). For each product also note the flaws the reviewer
+  admits to (scratches, dents, missing parts, repairs, how used it is): sellers of second-hand goods keep their
+  stock list from it. Leave it empty when no flaw was said.
 - When the video presents several products, each clip sells ONE product. Spread the clips over the products:
   give every product one clip before any product gets a second one; if there are more products than clips,
   pick the products with the strongest material."""
@@ -112,7 +115,8 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syll
 
 
 def clean_products(raw, by_id):
-    """Claude's product list, checked: [{"name", "price", "note", "first_id", "last_id"}] (ids may be None)."""
+    """Claude's product list, checked: [{"name", "price", "note", "flaws", "first_id", "last_id"}] (ids may be
+    None)."""
     out = []
     for p in raw if isinstance(raw, list) else []:
         if not isinstance(p, dict) or not str(p.get("name") or "").strip():
@@ -125,7 +129,8 @@ def clean_products(raw, by_id):
             a, b = b, a
         tags = p.get("hashtags") if isinstance(p.get("hashtags"), list) else []
         out.append({"name": str(p["name"]).strip()[:80], "price": str(p.get("price") or "").strip()[:60],
-                    "note": str(p.get("note") or "").strip()[:80], "first_id": a, "last_id": b,
+                    "note": str(p.get("note") or "").strip()[:80], "flaws": str(p.get("flaws") or "").strip()[:120],
+                    "first_id": a, "last_id": b,
                     "post": str(p.get("post") or "").strip()[:700],
                     "hashtags": [str(h).strip()[:40] for h in tags if str(h).strip()][:8]})
     return out

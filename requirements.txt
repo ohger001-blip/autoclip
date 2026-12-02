@@ -8,3 +8,4 @@ truststore>=0.9
 certifi
 httpx
 segno>=1.5
+openpyxl>=3.1

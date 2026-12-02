@@ -79,6 +79,9 @@ DEFAULTS = {
     "trim_mouth": True,
     # Tab ②: words the speech-to-text gave a lower probability than this get a red background (0 = never)
     "unsure_below": 0.6,
+    # The Excel stock list (stock.py). "" = outputs/รายการสินค้า.xlsx; else a folder (e.g. one that Google Drive
+    # keeps in sync, to read the list on the phone) or a full .xlsx path
+    "stock_file": "",
 }
 
 

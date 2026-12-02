@@ -47,6 +47,7 @@ import project  # noqa: E402
 import timeline  # noqa: E402
 import sfx as sfxlib  # noqa: E402
 import shots  # noqa: E402
+import stock  # noqa: E402
 import view  # noqa: E402
 from config import (FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, delete_profile,  # noqa: E402
                     load_profiles, save_profile, save_settings)
@@ -394,10 +395,11 @@ def _mmss(t):
     return f"{int(t) // 60}:{int(t) % 60:02d}"
 
 
-PROD_HEADERS = ["#", "สินค้า (แก้ได้)", "ราคาที่พูด (แก้ได้)", "จุดขาย (แก้ได้)", "ช่วงในวิดีโอ", "คลิปที่ได้"]
+PROD_HEADERS = ["#", "สินค้า (แก้ได้)", "ราคาที่พูด (แก้ได้)", "จุดขาย (แก้ได้)", "ตำหนิ (แก้ได้)", "ช่วงในวิดีโอ",
+                "คลิปที่ได้"]
 POST_LABEL = "ข้อความโพสต์ของสินค้าที่เลือก (แก้ได้ · บันทึกเองเมื่อคลิกออกจากช่อง)"
 SPLIT_BATCH = 5  # products per request when Claude cuts one clip for each
-N_PD = 9         # how many outputs the product box has (PD_OUTS)
+N_PD = 10        # how many outputs the product box has (PD_OUTS)
 
 
 def _cfg_now():
@@ -432,11 +434,12 @@ def _shot_items(state):
 
 def products_view(state, pick=None):
     """Everything in the product box of tab ② (order = PD_OUTS): what is for sale in this video - name, price,
-    where in the video, which clips sell it - the choice to cut one clip per product, pictures and post texts."""
+    where in the video, which clips sell it - the choice to cut one clip per product, pictures and post texts,
+    and whether the products are in the Excel stock list."""
     rows, rest = project.product_rows(state) if state else ([], [])
     if not rows:
         return (gr.update(visible=False), "", [], gr.update(choices=[], value=[]), [], "", [],
-                gr.update(choices=[], value=None), gr.update(value="", label=POST_LABEL))
+                gr.update(choices=[], value=None), gr.update(value="", label=POST_LABEL), "")
     esc = html.escape
     priced = sum(1 for r in rows if r["price"])
     empty = [r for r in rows if not r["clips"]]
@@ -448,7 +451,7 @@ def products_view(state, pick=None):
         head += " · คลิปที่ไม่ได้ผูกกับสินค้า: " + ", ".join(esc(project.clip_label(c)) for c in rest)
     head = (f"<div class='pd-head'>{head}</div><div class='pd-foot'>Claude สรุปจากบทพูด ตรวจชื่อและราคากับของจริง "
             "ผิดตรงไหนแก้ในตารางได้เลย รูปและข้อความโพสต์จะเปลี่ยนตาม · ลบชื่อให้ว่าง = เอาสินค้านั้นออกจากรายการ</div>")
-    data = [[str(r["n"]), r["name"], r["price"], r["note"],
+    data = [[str(r["n"]), r["name"], r["price"], r["note"], r["flaws"],
              f"{_mmss(r['s'])}–{_mmss(r['e'])}" if r["s"] is not None else "-",
              ", ".join(project.clip_label(c) for c in r["clips"]) or "ยังไม่มีคลิป"] for r in rows]
     choices = [(f"{r['n']}. {r['name']}"[:60], r["pid"]) for r in rows]
@@ -459,7 +462,81 @@ def products_view(state, pick=None):
     return (gr.update(visible=True, label=f"🛍️ สินค้าในวิดีโอนี้ ({len(rows)} รายการ)"), head, data,
             gr.update(choices=choices, value=[r["pid"] for r in empty]),
             [(path, cap) for path, cap, _ in items], shots.all_post(state), shots.files(state),
-            gr.update(choices=choices, value=pick), _post_view(state, pick))
+            gr.update(choices=choices, value=pick), _post_view(state, pick), _stock_note(state))
+
+
+def _stock_note(state):
+    """The line beside the Excel buttons: whether the products of this work are in the stock list."""
+    if not state or not state.get("products"):
+        return ""
+    last = state.get("stock") or {}
+    if not last.get("rows"):
+        return ("ยังไม่ได้บันทึกสินค้าชุดนี้ลงไฟล์ Excel · ไฟล์เดียวรวมสินค้าจากทุกวิดีโอ: วันที่ ชื่อ รายละเอียด/ตำหนิ ราคา "
+                "และสถานะขายแล้ว/ยังไม่ขาย")
+    when = time.strftime("%d/%m %H:%M", time.localtime(last.get("at") or 0))
+    todo = stock.pending(state)[1]
+    if todo:
+        return (f"บันทึกลง Excel ล่าสุด {when} · <span class='pd-warn'>มี {todo} รายการที่เพิ่มหรือแก้หลังจากนั้น</span> "
+                "→ กดบันทึกอีกครั้งเพื่อส่งไปที่ไฟล์")
+    return f"✓ สินค้าชุดนี้อยู่ในไฟล์ Excel แล้ว (บันทึกล่าสุด {when})"
+
+
+def save_stock(state):
+    """The products of this work go into the Excel stock list - one file for every video. Outputs: state, the
+    line beside the buttons."""
+    def fail(msg):
+        gr.Warning(msg)
+        return state, f"<span class='pd-warn'>⚠ {html.escape(msg)}</span>"
+
+    if not state:
+        return fail(NO_PROJECT)
+    if not project.ensure_pids(state):
+        return fail("งานนี้ไม่มีรายการสินค้า")
+    cfg = _cfg_now()
+    try:
+        try:
+            res = stock.save(state, cfg)
+        except stock.NoExcel:  # an installation whose update could not fetch the package
+            gr.Info("กำลังติดตั้งส่วนเสริมสำหรับเขียนไฟล์ Excel (ครั้งเดียว ใช้อินเทอร์เน็ต)…")
+            if not stock.install():
+                return fail("ติดตั้งส่วนเสริมสำหรับเขียนไฟล์ Excel ไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วกดอีกครั้ง")
+            res = stock.save(state, cfg)
+    except stock.Locked:
+        return fail("ไฟล์รายการสินค้าเปิดอยู่ใน Excel จึงบันทึกไม่ได้ → ปิดไฟล์ใน Excel ก่อน แล้วกดบันทึกอีกครั้ง")
+    except stock.Broken:
+        return fail(f"อ่านไฟล์ {stock.FILE_NAME} ไม่ได้ (ไฟล์อาจเสีย) โปรแกรมจึงไม่แตะไฟล์นั้น → ย้ายหรือเปลี่ยนชื่อไฟล์เดิม "
+                    "แล้วกดบันทึกอีกครั้งเพื่อเริ่มไฟล์ใหม่")
+    except OSError as e:
+        return fail(f"บันทึกไฟล์ Excel ไม่ได้: {str(e)[:160]}")
+    project.save(state)
+    parts = [f"เพิ่ม {res['added']} รายการ"] if res["added"] else []
+    if res["updated"]:
+        parts.append(f"อัปเดต {res['updated']} รายการ")
+    if res["same"]:
+        parts.append(f"อยู่ในไฟล์แล้ว {res['same']} รายการ")
+    if res["gone"]:
+        parts.append(f"ข้าม {res['gone']} รายการที่ถูกลบออกจากไฟล์ไปแล้ว")
+    done = " · ".join(parts)
+    gr.Info("บันทึกลงไฟล์ Excel แล้ว: " + done)
+    if res["other"]:
+        gr.Warning(f"ในไฟล์มีอีก {res['other']} แถวจากวิดีโอเดียวกันนี้ ที่บันทึกจากการวิเคราะห์รอบก่อนด้วยชื่ออื่น "
+                   "ตรวจว่าไม่ใช่ของชิ้นเดียวกัน (ถ้าซ้ำ ลบแถวนั้นใน Excel ได้เลย)")
+    return state, (f"✓ บันทึกแล้ว: {done} → ไฟล์ <b>{html.escape(os.path.basename(res['path']))}</b> "
+                   "(กด <b>เปิดไฟล์ Excel</b> เพื่อดู หรือเปลี่ยนสถานะเป็นขายแล้ว)")
+
+
+def open_stock():
+    """Open the Excel stock list with whatever opens .xlsx files on this computer."""
+    path = stock.path(_cfg_now())
+    if not os.path.isfile(path):
+        gr.Warning("ยังไม่มีไฟล์รายการสินค้า → กด “บันทึกสินค้าชุดนี้ลง Excel” ก่อน")
+        return
+    try:
+        os.startfile(path)  # Windows only
+    except AttributeError:
+        gr.Info(f"ไฟล์อยู่ที่ {path}")
+    except OSError as e:
+        gr.Warning(f"เปิดไฟล์ไม่ได้ ({str(e)[:120]}) · ไฟล์อยู่ที่ {path}")
 
 
 def split_products(state, table, picks, min_s, max_s, syl, progress=gr.Progress()):
@@ -499,26 +576,30 @@ def split_products(state, table, picks, min_s, max_s, syl, progress=gr.Progress(
 
 
 def products_edit(state, df, ticks, pick):
-    """Names, prices and selling points typed into the product table: saved, and the pictures and texts follow.
-    Outputs: state, summary, product table, ticks, gallery, post of all, files, selected product, its post."""
-    same = tuple(gr.update() for _ in range(8))
+    """Names, prices, selling points and flaws typed into the product table: saved, and the pictures and texts
+    follow. Outputs: state, summary, product table, ticks, gallery, post of all, files, selected product, its post,
+    the line about the Excel list."""
+    same = tuple(gr.update() for _ in range(9))
     if not state:
         return (state, *same)
     ps = project.ensure_pids(state)
     vals = df.values.tolist() if df is not None else []
     if len(vals) != len(ps):  # rows were added or removed by hand: show the real list again
         v = products_view(state, pick)
-        return (state, v[1], v[2], gr.update(), v[4], v[5], v[6], v[7], v[8])
+        return (state, v[1], v[2], gr.update(), v[4], v[5], v[6], v[7], v[8], v[9])
     if project.wiped([p.get("name") for p in ps], [(list(r) + [""] * 2)[1] for r in vals]) >= 2:
         gr.Warning(WIPED)  # an emptied name takes a product off the list: several at once is a slip of the hand
         v = products_view(state, pick)
-        return (state, v[1], v[2], gr.update(), v[4], v[5], v[6], v[7], v[8])
-    keep, redraw, check = [], [], []
+        return (state, v[1], v[2], gr.update(), v[4], v[5], v[6], v[7], v[8], v[9])
+    keep, redraw, check, flawed = [], [], [], False
     for p, r in zip(ps, vals):
-        name, price, note = (("" if x is None else str(x)).strip() for x in (list(r) + [""] * 4)[1:4])
+        name, price, note, flaws = (("" if x is None else str(x)).strip() for x in (list(r) + [""] * 5)[1:5])
         if not name:  # an emptied name takes the product off the list
             shots.remove_files(state, p)
             continue
+        if flaws != p.get("flaws", ""):  # stands on no picture and in no post: kept for the Excel list
+            p["flaws"] = flaws
+            flawed = True
         old_name, old_price = p.get("name", ""), p.get("price", "")
         if (name, price, note) != (old_name, old_price, p.get("note", "")):
             if name != old_name:
@@ -539,7 +620,7 @@ def products_edit(state, df, ticks, pick):
             if price != old_price and ((price and price not in text) or (not price and old_price in text)):
                 check.append(name)
         keep.append(p)
-    if len(keep) == len(ps) and not redraw:
+    if len(keep) == len(ps) and not redraw and not flawed:
         return (state, *same)
     removed = len(keep) != len(ps)
     state["products"] = keep
@@ -554,7 +635,7 @@ def products_edit(state, df, ticks, pick):
     v = products_view(state, pick)
     valid = {p["pid"] for p in keep}
     ticks = gr.update(choices=v[3]["choices"], value=[t for t in (ticks or []) if t in valid])
-    return (state, v[1], v[2] if removed else gr.update(), ticks, v[4], v[5], v[6], v[7], v[8])
+    return (state, v[1], v[2] if removed else gr.update(), ticks, v[4], v[5], v[6], v[7], v[8], v[9])
 
 
 def _redraw_products(state, word):
@@ -1676,6 +1757,8 @@ CSS = """
 .pd-head { margin: 2px 0 4px; }
 .pd-foot { opacity: .7; font-size: .9em; margin-bottom: 4px; }
 .pd-warn { color: #e8590c; font-weight: 600; }
+#stock-row { align-items: center; margin: 2px 0 8px; }
+#stock-row .pd-foot { margin: 0; }
 #profile-row { align-items: end; }
 /* style tab: the sub-pages (ซับ / ป้ายฮุก / ...) as large buttons, the one that is open in orange */
 #style-tabs button[role="tab"] { font-size: 16px; font-weight: 600; padding: 10px 18px; margin: 0 8px 8px 0;
@@ -1737,8 +1820,14 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
             with gr.Accordion("🛍️ สินค้าในวิดีโอนี้", open=True, visible=False) as prod_acc:
                 prod_html = gr.HTML()
                 prod_table = gr.Dataframe(headers=PROD_HEADERS, datatype=["str"] * len(PROD_HEADERS), interactive=True,
-                                          wrap=True, static_columns=[0, 4, 5], elem_id="prod-table", show_label=False,
-                                          column_widths=["5%", "24%", "15%", "26%", "11%", "19%"], max_height=300)
+                                          wrap=True, static_columns=[0, 5, 6], elem_id="prod-table", show_label=False,
+                                          column_widths=["4%", "21%", "13%", "21%", "17%", "9%", "15%"],
+                                          max_height=300)
+                with gr.Row(equal_height=True, elem_id="stock-row"):
+                    stock_btn = gr.Button("📗 บันทึกสินค้าชุดนี้ลง Excel", size="sm", scale=0, min_width=230)
+                    stock_open_btn = gr.Button("เปิดไฟล์ Excel", size="sm", scale=0, min_width=130)
+                    with gr.Column(scale=1, min_width=260):
+                        stock_msg = gr.HTML(elem_classes="pd-foot")
                 with gr.Row(equal_height=True):
                     split_pick = gr.CheckboxGroup([], value=[], scale=5, show_select_all=True,
                                                   label="ซอยเป็นสินค้าละคลิป: ติ๊กสินค้าที่อยากได้คลิป "
@@ -2000,7 +2089,8 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     mk_sync = dict(fn=marks_view, inputs=[state, table], outputs=mk_data, show_progress="hidden")
     mk_push = dict(fn=None, inputs=[mk_data], outputs=None,
                    js="(d) => { try { window.acMarks = JSON.parse(d || '{}'); } catch (e) { window.acMarks = {}; } }")
-    PD_OUTS = [prod_acc, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post]
+    PD_OUTS = [prod_acc, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post,
+               stock_msg]
     pd_sync = dict(fn=products_view, inputs=[state, prod_dd], outputs=PD_OUTS, show_progress="hidden")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
                       show_progress_on=logbox).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push).then(
@@ -2040,8 +2130,10 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     split_btn.click(split_products, [state, table, split_pick, min_s, max_s, syl],
                     [state, table, sel_row, edit_info], show_progress_on=prod_html).then(**pd_sync)
     prod_table.input(products_edit, [state, prod_table, split_pick, prod_dd],
-                     [state, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post],
-                     show_progress="hidden")
+                     [state, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post,
+                      stock_msg], show_progress="hidden")
+    stock_btn.click(save_stock, state, [state, stock_msg], show_progress="minimal")
+    stock_open_btn.click(open_stock, None, None, show_progress="hidden")
     shots_btn.click(make_shots, [state, prod_dd], [state, *PD_OUTS], show_progress_on=prod_gal)
     prod_gal.select(shot_pick, state, prod_dd, show_progress="hidden").then(
         show_post, [state, prod_dd], prod_post, show_progress="hidden")

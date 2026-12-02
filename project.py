@@ -106,7 +106,14 @@ def save(proj):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    for _ in range(8):  # swapped in whole, so the work on disk is never half a file
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: a virus scanner or the search index is looking at the file this instant
+            time.sleep(0.05)
+    shutil.copyfile(tmp, path)
+    os.remove(tmp)
 
 
 def load(folder):
@@ -208,14 +215,15 @@ def _same_name(a, b):
 
 def product_rows(proj):
     """The products of the video with where they are and which clips sell them:
-    [{"n", "name", "price", "note", "s", "e" (seconds or None), "clips": [clip, ...]}], and the clips that
+    [{"n", "name", "price", "note", "flaws", "s", "e" (seconds or None), "clips": [clip, ...]}], and the clips that
     belong to no product. A clip goes to the product it names, else to the one most of its phrases lie in."""
     ids = by_id(proj)
     rows = []
     for n, p in enumerate(ensure_pids(proj), 1):
         a, b = ids.get(p.get("first_id")), ids.get(p.get("last_id"))
         rows.append({"n": n, "pid": p["pid"], "name": p.get("name", ""), "price": p.get("price", ""),
-                     "note": p.get("note", ""), "s": a["s"] if a else None, "e": b["e"] if b else None, "clips": []})
+                     "note": p.get("note", ""), "flaws": p.get("flaws", ""), "s": a["s"] if a else None,
+                     "e": b["e"] if b else None, "clips": []})
     rest = []
     for c in proj.get("clips", []):
         hit = next((r for r in rows if _same_name(r["name"], c.get("product"))), None)
