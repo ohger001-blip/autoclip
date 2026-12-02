@@ -100,12 +100,25 @@ def load_env():
                     os.environ.setdefault(k.strip(), v.strip().strip('"'))
 
 
+def _read_json(path):
+    """A JSON file as it is on disk. Windows refuses to open a file for an instant while another part of the
+    program swaps a new version in (a save from the screen while the folder watcher reads, say), and a save that
+    had to fall back to copying can be met half-written: wait a moment and look again instead of failing."""
+    for left in range(11, -1, -1):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (PermissionError, ValueError):
+            if not left:
+                raise
+            time.sleep(0.03)
+
+
 def load_settings():
     cfg = dict(DEFAULTS)
     path = os.path.join(APP_DIR, "settings.json")
     if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+        cfg.update(_read_json(path))
     load_env()
     return cfg
 
@@ -175,21 +188,18 @@ def save_settings(updates):
     """Persist UI style choices to settings.json so they load next time."""
     path = os.path.join(APP_DIR, "settings.json")
     with _save_lock:
-        data = {}
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
+        data = _read_json(path) if os.path.exists(path) else {}
         data.update(updates)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        for _ in range(8):  # swapped in whole, so a reader never meets half a file
+        for _ in range(20):  # swapped in whole, so a reader never meets half a file
             try:
                 os.replace(tmp, path)
                 return
             except PermissionError:  # Windows: another part of the program is reading the file this instant
                 time.sleep(0.05)
-        shutil.copyfile(tmp, path)
+        shutil.copyfile(tmp, path)  # the last resort; a reader that meets it half-written looks again (_read_json)
         os.remove(tmp)
 
 
