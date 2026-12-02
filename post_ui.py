@@ -279,6 +279,9 @@ def _saved(section, key):
 def build(state, tabs):
     """Create the tab inside the current gr.Tabs() `tabs`. Returns what app.py needs for the page-load event."""
     with gr.Tab("⑤ โพสต์", id="post") as tab:
+        gr.HTML("<span class='step'>ขั้นที่ 5</span>ติ๊กคลิป เลือกว่าจะโพสต์ไปที่ไหน แล้วกดปุ่มสีส้ม <b>โพสต์คลิปที่เลือก</b> · "
+                "ครั้งแรกต้องเชื่อมบัญชีในกล่องทางขวาก่อน (ทำครั้งเดียว) · จะโพสต์เองจากมือถือก็ได้ ดูที่แท็บ ⑥",
+                elem_classes="step-tip")
         with gr.Row(equal_height=False):
             with gr.Column(scale=3):
                 hint = gr.Markdown(NO_PROJECT)
@@ -299,7 +302,7 @@ def build(state, tabs):
                                    label="YouTube: ใครดูได้")
                 plan = gr.Markdown("")
                 again = gr.Checkbox(False, label="โพสต์ซ้ำได้ แม้คลิปนั้นเคยส่งไปแพลตฟอร์มนั้นแล้ว")
-                post_btn = gr.Button("โพสต์คลิปที่เลือก", variant="primary", size="lg")
+                post_btn = gr.Button("▶ โพสต์คลิปที่เลือก", variant="primary", size="lg")
                 log = gr.Textbox(label="สถานะ", lines=7, max_lines=18, autoscroll=True)
                 with gr.Accordion("ประวัติการโพสต์ของงานนี้", open=True):
                     history = gr.Markdown("")
@@ -307,7 +310,9 @@ def build(state, tabs):
                 gr.Markdown("📱 **โพสต์เองจากมือถือ** (Shopee หรือแพลตฟอร์มที่ยังไม่ได้เชื่อมต่อ): ดาวน์โหลดคลิปและ"
                             "คัดลอกแคปชันได้จากหน้ามือถือ ซึ่งเปิดได้ที่แท็บ ⑥", elem_id="post-phone-hint")
                 to_mobile = gr.Button("ไปที่แท็บ ⑥ มือถือ", size="sm")
-                with gr.Accordion("บัญชีที่เชื่อมต่อ (ตั้งค่าครั้งเดียว)", open=True):
+                # open until an account is connected; after that it is in the way of everyday work
+                with gr.Accordion("🔑 บัญชีที่เชื่อมต่อ — ตั้งค่าครั้งเดียว (กดเพื่อเปิด/ปิด)",
+                                  open=not any(posting.connected(k) for k in posting.MODULES)):
                     gr.Markdown("รหัสและโทเคนทั้งหมดเก็บในไฟล์ `accounts.json` บนเครื่องนี้เท่านั้น "
                                 "ไม่ถูกส่งไปที่อื่นนอกจากแพลตฟอร์มนั้น ๆ — อย่าส่งไฟล์นี้หรือค่าพวกนี้ให้ใคร")
                     with gr.Tabs():

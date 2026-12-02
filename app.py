@@ -1,7 +1,9 @@
 """AutoClip — local web UI: drop a product review, get affiliate-ready short clips.
 
-Tabs: ① วิเคราะห์ (transcribe + Claude picks clips, or reopen saved work) → ② แก้ซับ → ③ สไตล์ → ④ เรนเดอร์
-→ ⑤ โพสต์ (YouTube / Facebook / TikTok draft / send to phone).
+Tabs: ① ใส่วิดีโอ (transcribe + Claude picks clips, or reopen saved work) → ② ตรวจและแก้ (products, subtitles)
+→ ③ สไตล์ซับ → ④ ทำคลิป (render) → ⑤ โพสต์ (YouTube / Facebook / TikTok draft / send to phone).
+Every tab says in one line what to do there and has a button to the next one: the screens are for people who
+are not at home on a computer.
 """
 import os
 
@@ -77,7 +79,7 @@ KW_LABELS = {"ไม่ไฮไลท์": "none", "เปลี่ยนสี
 TIMING_LABELS = {"ตามเสียงพูดจริง (แนะนำ)": "word", "เฉลี่ยตามจำนวนพยางค์": "even"}
 MEDIA_MODE_LABELS = {"เต็มจอ (ตัดภาพไปที่สินค้า)": "full", "การ์ดลอย (ยังเห็นคนพูด)": "card"}
 MEDIA_FIT_LABELS = {"อัตโนมัติ": "auto", "ครอบเต็มจอ (ตัดขอบภาพ)": "cover", "เห็นทั้งภาพ + พื้นหลังเบลอ": "contain"}
-NO_PROJECT = "ยังไม่มีงานที่เปิดอยู่ กดวิเคราะห์ หรือเปิดงานเดิมในแท็บ ① ก่อน"
+NO_PROJECT = "ยังไม่มีงานที่เปิดอยู่ → ไปที่แท็บ ① ใส่วิดีโอแล้วกด “เริ่มวิเคราะห์วิดีโอ” หรือเปิดงานเดิมก่อน"
 
 
 def _path(f):
@@ -380,7 +382,7 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         if len(proj.get("products") or []) > 1:
             log(f"พบสินค้า {len(proj['products'])} รายการ → ด้านบนของแท็บ ② เลือกได้ว่าจะซอยเป็นสินค้าละคลิปไหม "
                 "และกำลังทำรูปสินค้าพร้อมข้อความโพสต์ให้")
-        log("เสร็จ → ตรวจ/แก้ซับในแท็บ ② แล้ว ③ ปรับสไตล์ และ ④ เรนเดอร์ (งานนี้ถูกบันทึกไว้ เปิดกลับมาทำต่อได้)")
+        log("เสร็จ → ตรวจสินค้าและซับในแท็บ ② แล้วกดปุ่ม “ถัดไป” ไปขั้นที่ ③ สไตล์ซับ และ ④ ทำคลิป (งานนี้ถูกบันทึกไว้ เปิดกลับมาทำต่อได้)")
         yield _loaded(proj, "\n".join(logs))
     except Exception as e:
         log(f"ผิดพลาด: {e}")
@@ -399,7 +401,7 @@ PROD_HEADERS = ["#", "สินค้า (แก้ได้)", "ราคาท
                 "คลิปที่ได้"]
 POST_LABEL = "ข้อความโพสต์ของสินค้าที่เลือก (แก้ได้ · บันทึกเองเมื่อคลิกออกจากช่อง)"
 SPLIT_BATCH = 5  # products per request when Claude cuts one clip for each
-N_PD = 10        # how many outputs the product box has (PD_OUTS)
+N_PD = 12        # how many outputs the product box has (PD_OUTS)
 
 
 def _cfg_now():
@@ -435,11 +437,12 @@ def _shot_items(state):
 def products_view(state, pick=None):
     """Everything in the product box of tab ② (order = PD_OUTS): what is for sale in this video - name, price,
     where in the video, which clips sell it - the choice to cut one clip per product, pictures and post texts,
-    and whether the products are in the Excel stock list."""
+    whether the products are in the Excel stock list, and which list that is."""
     rows, rest = project.product_rows(state) if state else ([], [])
     if not rows:
         return (gr.update(visible=False), "", [], gr.update(choices=[], value=[]), [], "", [],
-                gr.update(choices=[], value=None), gr.update(value="", label=POST_LABEL), "")
+                gr.update(choices=[], value=None), gr.update(value="", label=POST_LABEL), "",
+                gr.update(), gr.update(visible=False))
     esc = html.escape
     priced = sum(1 for r in rows if r["price"])
     empty = [r for r in rows if not r["clips"]]
@@ -459,56 +462,150 @@ def products_view(state, pick=None):
     items = _shot_items(state)
     if pick not in pids:
         pick = items[0][2] if items else pids[0]
+    xl, files = _xl_pick(state)
     return (gr.update(visible=True, label=f"🛍️ สินค้าในวิดีโอนี้ ({len(rows)} รายการ)"), head, data,
             gr.update(choices=choices, value=[r["pid"] for r in empty]),
             [(path, cap) for path, cap, _ in items], shots.all_post(state), shots.files(state),
-            gr.update(choices=choices, value=pick), _post_view(state, pick), _stock_note(state))
+            gr.update(choices=choices, value=pick), _post_view(state, pick), _stock_note(state, xl, files),
+            gr.update(choices=_xl_choices(files), value=xl), gr.update(visible=xl == stock.NEW))
 
 
-def _stock_note(state):
-    """The line beside the Excel buttons: whether the products of this work are in the stock list."""
+XL_NEW_LABEL = "➕ สร้างไฟล์ใหม่…"
+XL_NAME_ERRORS = {"empty": "พิมพ์ชื่อไฟล์ใหม่ในช่อง “ชื่อไฟล์ใหม่” ก่อน แล้วกดบันทึกอีกครั้ง",
+                  "chars": "ชื่อไฟล์ใช้เครื่องหมาย \\ / : * ? \" < > | ไม่ได้ และห้ามขึ้นต้นด้วย ~ → ลองชื่ออื่น",
+                  "long": "ชื่อไฟล์ยาวเกินไป (ไม่เกิน 80 ตัวอักษร)",
+                  "taken": "มีไฟล์ Excel ชื่อนี้อยู่แล้ว และไม่ใช่ไฟล์รายการสินค้าของโปรแกรม → ใช้ชื่ออื่น"}
+XL_GONE = "ไม่พบไฟล์ Excel ที่เลือกแล้ว (อาจถูกลบหรือเปลี่ยนชื่อ) → เลือกไฟล์อีกครั้ง"
+
+
+def _xl_lists(state, cfg):
+    """The Excel lists on offer for a work (full paths)."""
+    return stock.lists(cfg, [cfg.get("stock_last"), *stock.records(state)])
+
+
+def _xl_pick(state, cfg=None):
+    """(the Excel list the work on screen goes into, the lists on offer). What the seller chose in this sitting
+    stands (state["xl"], not saved with the work); else it is the list the work was saved into last, else the one
+    that was used last. stock.NEW = the seller is about to name a new file."""
+    cfg = cfg or _cfg_now()
+    files = _xl_lists(state, cfg)
+    chosen = ((state or {}).get("xl") or {}).get("pick")
+    if chosen == stock.NEW:
+        return stock.NEW, files
+    if chosen:
+        hit = [f for f in files if stock._key(f) == stock._key(chosen)]
+        if hit:
+            return hit[0], files
+    return stock.pick(state, cfg, files), files
+
+
+def _xl_choices(files):
+    """The lists as the choices of the file dropdown: a name each, and at the end "a new file"."""
+    return [(stock.label(f) + ("" if os.path.isfile(f) else " (ยังไม่มีไฟล์ · สร้างให้ตอนบันทึก)"), f)
+            for f in files] + [(XL_NEW_LABEL, stock.NEW)]
+
+
+def _stock_note(state, pick=None, files=None):
+    """The line beside the Excel buttons: whether the products of this work are in the list that is chosen."""
     if not state or not state.get("products"):
         return ""
-    last = state.get("stock") or {}
+    if pick is None:
+        pick, files = _xl_pick(state)
+    if pick == stock.NEW:
+        return ("พิมพ์ชื่อไฟล์ใหม่ในช่อง <b>ชื่อไฟล์ใหม่</b> แล้วกด <b>บันทึกสินค้าชุดนี้ลง Excel</b> → "
+                "โปรแกรมจะสร้างไฟล์นั้นและใส่สินค้าชุดนี้ให้")
+    name = f"<b>{html.escape(stock.label(pick))}</b>"
+    last = stock.record(state, pick)
     if not last.get("rows"):
-        return ("ยังไม่ได้บันทึกสินค้าชุดนี้ลงไฟล์ Excel · ไฟล์เดียวรวมสินค้าจากทุกวิดีโอ: วันที่ ชื่อ รายละเอียด/ตำหนิ ราคา "
-                "และสถานะขายแล้ว/ยังไม่ขาย")
+        note = f"ยังไม่ได้บันทึกสินค้าชุดนี้ลงไฟล์ {name}"
+        other = sorted((r for k, r in stock.records(state).items() if k != stock._key(pick) and r.get("rows")),
+                       key=lambda r: r.get("at") or 0)
+        if other:  # in another list already: saving here as well puts the products into both
+            note += (" · <span class='pd-warn'>งานนี้บันทึกไว้ในไฟล์ "
+                     f"<b>{html.escape(stock.label(other[-1].get('file') or ''))}</b> แล้ว</span> "
+                     "(ถ้าบันทึกลงไฟล์นี้ด้วย สินค้าจะอยู่ทั้งสองไฟล์)")
+        elif not any(os.path.isfile(f) for f in files or []):
+            note += " · ไฟล์เดียวรวมสินค้าจากทุกวิดีโอ: วันที่ ชื่อ รายละเอียด/ตำหนิ ราคา และสถานะขายแล้ว/ยังไม่ขาย"
+        return note
     when = time.strftime("%d/%m %H:%M", time.localtime(last.get("at") or 0))
-    todo = stock.pending(state)[1]
+    todo = stock.pending(state, pick)[1]
     if todo:
-        return (f"บันทึกลง Excel ล่าสุด {when} · <span class='pd-warn'>มี {todo} รายการที่เพิ่มหรือแก้หลังจากนั้น</span> "
-                "→ กดบันทึกอีกครั้งเพื่อส่งไปที่ไฟล์")
-    return f"✓ สินค้าชุดนี้อยู่ในไฟล์ Excel แล้ว (บันทึกล่าสุด {when})"
+        return (f"บันทึกลงไฟล์ {name} ล่าสุด {when} · <span class='pd-warn'>มี {todo} รายการที่เพิ่มหรือแก้หลังจากนั้น"
+                "</span> → กดบันทึกอีกครั้งเพื่อส่งไปที่ไฟล์")
+    return f"✓ สินค้าชุดนี้อยู่ในไฟล์ {name} แล้ว (บันทึกล่าสุด {when})"
 
 
-def save_stock(state):
-    """The products of this work go into the Excel stock list - one file for every video. Outputs: state, the
-    line beside the buttons."""
+def copied(text):
+    """A copy button was pressed. The copying is done in the page, and the button itself says how it went; here
+    only the case that there was nothing to copy."""
+    if not str(text or "").strip():
+        gr.Warning("ยังไม่มีข้อความให้คัดลอก")
+
+
+def pick_stock(state, pick):
+    """Another Excel list was chosen in the dropdown: it is the one for this work from now on (for this sitting).
+    Outputs: state, the line beside the buttons, the box for the name of a new file."""
+    if state:
+        state["xl"] = {"pick": pick}
+    return state, _stock_note(state, pick, None if pick == stock.NEW else _xl_lists(state, _cfg_now())), gr.update(
+        visible=pick == stock.NEW)
+
+
+def save_stock(state, pick=None, new_name=""):
+    """The products of this work go into an Excel stock list: the one chosen in the dropdown (`pick`; None = the
+    one the work goes into by itself), or a new file of the name typed. Outputs: state, the line beside the
+    buttons, the file dropdown, the box for the name of a new file."""
     def fail(msg):
         gr.Warning(msg)
-        return state, f"<span class='pd-warn'>⚠ {html.escape(msg)}</span>"
+        return state, f"<span class='pd-warn'>⚠ {html.escape(msg)}</span>", gr.update(), gr.update()
 
     if not state:
         return fail(NO_PROJECT)
     if not project.ensure_pids(state):
         return fail("งานนี้ไม่มีรายการสินค้า")
     cfg = _cfg_now()
+    files = _xl_lists(state, cfg)
+    if pick == stock.NEW:
+        try:
+            target = stock.new_path(cfg, new_name)
+        except stock.BadName as e:
+            return fail(XL_NAME_ERRORS.get(str(e), "ใช้ชื่อไฟล์นี้ไม่ได้ → ลองชื่ออื่น"))
+    elif pick:
+        hit = [f for f in files if stock._key(f) == stock._key(pick)]
+        if not hit:  # deleted or renamed since the page showed it: the dropdown shows what there is now
+            state.pop("xl", None)
+            gr.Warning(XL_GONE)
+            return (state, f"<span class='pd-warn'>⚠ {html.escape(XL_GONE)}</span>",
+                    gr.update(choices=_xl_choices(files), value=stock.pick(state, cfg, files)), gr.update(visible=False))
+        target = hit[0]
+    else:
+        target = _xl_pick(state, cfg)[0]
+        if target == stock.NEW:
+            return fail(XL_NAME_ERRORS["empty"])
+    shown, made = stock.label(target), not os.path.isfile(target)
     try:
         try:
-            res = stock.save(state, cfg)
+            res = stock.save(state, cfg, target=target)
         except stock.NoExcel:  # an installation whose update could not fetch the package
             gr.Info("กำลังติดตั้งส่วนเสริมสำหรับเขียนไฟล์ Excel (ครั้งเดียว ใช้อินเทอร์เน็ต)…")
             if not stock.install():
                 return fail("ติดตั้งส่วนเสริมสำหรับเขียนไฟล์ Excel ไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วกดอีกครั้ง")
-            res = stock.save(state, cfg)
+            res = stock.save(state, cfg, target=target)
     except stock.Locked:
-        return fail("ไฟล์รายการสินค้าเปิดอยู่ใน Excel จึงบันทึกไม่ได้ → ปิดไฟล์ใน Excel ก่อน แล้วกดบันทึกอีกครั้ง")
+        return fail(f"ไฟล์ {shown} เปิดอยู่ใน Excel จึงบันทึกไม่ได้ → ปิดไฟล์ใน Excel ก่อน แล้วกดบันทึกอีกครั้ง")
     except stock.Broken:
-        return fail(f"อ่านไฟล์ {stock.FILE_NAME} ไม่ได้ (ไฟล์อาจเสีย) โปรแกรมจึงไม่แตะไฟล์นั้น → ย้ายหรือเปลี่ยนชื่อไฟล์เดิม "
-                    "แล้วกดบันทึกอีกครั้งเพื่อเริ่มไฟล์ใหม่")
+        return fail(f"อ่านไฟล์ {shown} ไม่ได้ (ไฟล์อาจเสีย) โปรแกรมจึงไม่แตะไฟล์นั้น → ย้ายหรือเปลี่ยนชื่อไฟล์เดิม "
+                    "แล้วกดบันทึกอีกครั้งเพื่อเริ่มไฟล์ใหม่ หรือเลือกไฟล์อื่น")
+    except stock.Foreign:
+        return fail(f"ไฟล์ {shown} ไม่ใช่ไฟล์รายการสินค้าของโปรแกรม จึงไม่แตะไฟล์นั้น → เลือกไฟล์อื่นหรือสร้างไฟล์ใหม่")
     except OSError as e:
         return fail(f"บันทึกไฟล์ Excel ไม่ได้: {str(e)[:160]}")
+    state["xl"] = {"pick": target}
     project.save(state)
+    try:
+        save_settings({"stock_last": os.path.basename(target)})  # the next work is offered this list first
+    except OSError:
+        pass
     parts = [f"เพิ่ม {res['added']} รายการ"] if res["added"] else []
     if res["updated"]:
         parts.append(f"อัปเดต {res['updated']} รายการ")
@@ -517,19 +614,33 @@ def save_stock(state):
     if res["gone"]:
         parts.append(f"ข้าม {res['gone']} รายการที่ถูกลบออกจากไฟล์ไปแล้ว")
     done = " · ".join(parts)
-    gr.Info("บันทึกลงไฟล์ Excel แล้ว: " + done)
+    gr.Info(("สร้างไฟล์ใหม่ " if made else "บันทึกลงไฟล์ ") + f"{shown} แล้ว: " + done)
+    if pick == stock.NEW and not made:
+        gr.Info(f"มีไฟล์ชื่อ {shown} อยู่แล้ว จึงบันทึกต่อในไฟล์นั้น")
     if res["other"]:
         gr.Warning(f"ในไฟล์มีอีก {res['other']} แถวจากวิดีโอเดียวกันนี้ ที่บันทึกจากการวิเคราะห์รอบก่อนด้วยชื่ออื่น "
                    "ตรวจว่าไม่ใช่ของชิ้นเดียวกัน (ถ้าซ้ำ ลบแถวนั้นใน Excel ได้เลย)")
-    return state, (f"✓ บันทึกแล้ว: {done} → ไฟล์ <b>{html.escape(os.path.basename(res['path']))}</b> "
-                   "(กด <b>เปิดไฟล์ Excel</b> เพื่อดู หรือเปลี่ยนสถานะเป็นขายแล้ว)")
+    files = _xl_lists(state, cfg)
+    return (state, (f"✓ บันทึกแล้ว: {done} → ไฟล์ <b>{html.escape(shown)}</b> "
+                    "(กด <b>เปิดไฟล์ Excel</b> เพื่อดู หรือเปลี่ยนสถานะเป็นขายแล้ว)"),
+            gr.update(choices=_xl_choices(files), value=target), gr.update(value="", visible=False))
 
 
-def open_stock():
-    """Open the Excel stock list with whatever opens .xlsx files on this computer."""
-    path = stock.path(_cfg_now())
-    if not os.path.isfile(path):
-        gr.Warning("ยังไม่มีไฟล์รายการสินค้า → กด “บันทึกสินค้าชุดนี้ลง Excel” ก่อน")
+def open_stock(state=None, pick=None):
+    """Open the Excel stock list that is chosen with whatever opens .xlsx files on this computer."""
+    cfg = _cfg_now()
+    files = _xl_lists(state, cfg)
+    if pick == stock.NEW:
+        path = None
+    elif pick:
+        path = next((f for f in files if stock._key(f) == stock._key(pick)), None)
+        if path is None:  # deleted or renamed since the page showed it - never some other file instead
+            gr.Warning(XL_GONE)
+            return
+    else:
+        path = stock.pick(state, cfg, files)
+    if not path or not os.path.isfile(path):
+        gr.Warning("ยังไม่มีไฟล์นี้ → กด “บันทึกสินค้าชุดนี้ลง Excel” ก่อน")
         return
     try:
         os.startfile(path)  # Windows only
@@ -1710,11 +1821,50 @@ SYNC_JS = """
 </script>
 """
 
+# The copy buttons: the text goes to the clipboard in the page, and the button itself says that it did.
+COPY_HEAD = """
+<script>
+window.acCopy = (text, id) => {
+  text = text || "";
+  if (!text.trim()) return;
+  const b = id && document.getElementById(id);
+  const say = (ok) => {  // the button tells how it went, for a moment
+    if (!b) return;
+    if (!b.dataset.label) b.dataset.label = b.textContent;
+    b.textContent = ok ? "✓ คัดลอกแล้ว → ไปกดวาง (Ctrl+V) ได้เลย" : "คัดลอกไม่ได้ → ลากคลุมข้อความ แล้วกด Ctrl+C";
+    b.classList.toggle("copied", ok);
+    b.classList.toggle("copy-failed", !ok);
+    clearTimeout(b._acT);
+    b._acT = setTimeout(() => { b.textContent = b.dataset.label; b.classList.remove("copied", "copy-failed"); },
+                        ok ? 3000 : 7000);
+  };
+  const old = () => {  // a page opened by another address than this computer's own has no clipboard API
+    const ta = document.createElement("textarea");
+    let ok = false;
+    ta.value = text;
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { ok = document.execCommand("copy"); } catch (e) {}
+    ta.remove();
+    return ok;
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(() => say(true), () => say(old()));
+  } else {
+    say(old());
+  }
+};
+</script>
+"""
+COPY_JS = "(t) => { if (window.acCopy) window.acCopy(t, '%s'); return [t]; }"
+
 try:
     with open(os.path.join(APP_DIR, "timeline.js"), encoding="utf-8") as _f:
         HEAD = SYNC_JS + "<script>\n" + _f.read() + "\n</script>"
 except OSError:  # an update that did not finish: everything else still works, the next start repairs it
     HEAD = SYNC_JS
+HEAD += COPY_HEAD
 
 CSS = """
 /* Gradio hides overflow on its outer box, which stops "sticky" panels from following the window. */
@@ -1755,10 +1905,21 @@ CSS = """
 #prod-table .selection-button, #prod-table .cell-menu-button, #prod-table .cell-menu,
 #post-table .selection-button, #post-table .cell-menu-button, #post-table .cell-menu { display: none !important; }
 .pd-head { margin: 2px 0 4px; }
-.pd-foot { opacity: .7; font-size: .9em; margin-bottom: 4px; }
+.pd-foot { opacity: .8; font-size: .92em; margin-bottom: 4px; }
 .pd-warn { color: #e8590c; font-weight: 600; }
-#stock-row { align-items: center; margin: 2px 0 8px; }
-#stock-row .pd-foot { margin: 0; }
+#stock-box { padding: 10px 12px 4px !important; margin: 6px 0 12px; border-radius: 10px !important;
+  border: 1px solid rgba(31, 122, 67, .6) !important; }
+#stock-box .box-title { font-size: 1.1em; margin-bottom: 6px; }
+#stock-row button { white-space: nowrap; }
+#stock-box .pd-foot { margin: 6px 0 2px; opacity: .85; font-size: .95em; }
+#stock-save { background: #1f7a43 !important; border-color: #1f7a43 !important; color: #fff !important;
+  font-size: var(--text-lg) !important; font-weight: 600 !important; }
+#stock-save:hover { filter: brightness(1.12); }
+/* copying a text: a button that says what it does, and says that it did */
+.copy-btn { font-size: var(--text-lg) !important; font-weight: 600 !important; border: 2px solid #f59e0b !important;
+  margin: -2px 0 12px !important; }
+.copy-btn.copied { background: #1f7a43 !important; border-color: #1f7a43 !important; color: #fff !important; }
+.copy-btn.copy-failed { background: #b45309 !important; border-color: #b45309 !important; color: #fff !important; }
 #profile-row { align-items: end; }
 /* style tab: the sub-pages (ซับ / ป้ายฮุก / ...) as large buttons, the one that is open in orange */
 #style-tabs button[role="tab"] { font-size: 16px; font-weight: 600; padding: 10px 18px; margin: 0 8px 8px 0;
@@ -1768,7 +1929,50 @@ CSS = """
 #style-tabs button[role="tab"]::after { display: none; }
 .sec-head { margin: 10px 0 -4px !important; }
 .sec-head h4 { margin: 0; padding: 2px 10px; border-left: 4px solid #f59e0b; font-size: 15px; }
+/* ---- for people who are not at home on a computer: large, plain, one thing to do at a time */
+footer { display: none !important; }   /* "Use via API", "Built with Gradio": nothing a seller needs */
+/* the steps ① - ⑥ as large buttons, the one that is open in orange */
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"] { font-size: 17px; font-weight: 600;
+  padding: 10px 18px; margin: 0 8px 8px 0; border-radius: 10px; height: auto;
+  border: 1px solid var(--border-color-primary, #d1d5db);
+  background: var(--button-secondary-background-fill, #f3f4f6); color: var(--body-text-color, #111); }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"].selected { background: #f59e0b;
+  border-color: #f59e0b; color: #111; }
+#main-tabs > .tab-wrapper > .tab-container > button[role="tab"]::after { display: none; }
+/* what to do on this page, in one line - and the way on to the next step */
+.step-row { align-items: stretch; margin-bottom: 4px; }
+/* Gradio puts a component's class on its outer box and on its text: the look belongs to the text alone (a note
+   that is dimmed twice is too faint to read) */
+.block.step-tip, .block.box-title, .block.pd-foot { padding: 0 !important; margin: 0 !important; border: 0 !important;
+  background: none !important; opacity: 1 !important; font-size: 1em !important; }
+.step-tip .html-container, .box-title .html-container { padding: 0 !important; }
+.prose.step-tip { padding: 10px 14px; border-radius: 10px; border-left: 6px solid #f59e0b;
+  background: rgba(245, 158, 11, .13); font-size: 1.06em; line-height: 1.6; }
+/* the boxes that take a file say in Thai what to do */
+[data-testid="upload-text"] { font-size: 0 !important; }
+[data-testid="upload-text"] .or { display: none !important; }
+[data-testid="upload-text"]::after { content: "คลิกที่นี่เพื่อเลือกไฟล์ \\A หรือลากไฟล์มาวางในกรอบนี้"; white-space: pre-line;
+  font-size: var(--text-lg); line-height: 1.6; text-align: center; }
+[data-testid="upload-text"] .icon-wrap { width: 32px; margin-bottom: 4px; }
+.step-tip .step { background: #f59e0b; color: #111; font-weight: 700; padding: 2px 11px; border-radius: 999px;
+  margin-right: 8px; white-space: nowrap; }
+.next-btn { font-size: var(--text-lg) !important; font-weight: 600 !important; height: 100%; white-space: nowrap; }
+/* the timeline stays at the bottom of the window only while the subtitles are on screen, not over the products */
+#edit-zone { gap: var(--layout-gap, 16px); }
 """
+
+THEME = gr.themes.Default(text_size=gr.themes.sizes.text_lg)  # every text one size up
+
+STEP_TIPS = {
+    1: "<span class='step'>ขั้นที่ 1</span>ใส่ไฟล์วิดีโอรีวิว แล้วกดปุ่มสีส้ม <b>เริ่มวิเคราะห์วิดีโอ</b> · "
+       "โปรแกรมจะถอดเสียง เลือกช่วงที่น่าทำคลิป และทำซับให้เอง แล้วพาไปขั้นที่ 2",
+    2: "<span class='step'>ขั้นที่ 2</span>ตรวจรายการสินค้าและซับ ผิดตรงไหนแก้ได้เลย (บันทึกให้เอง) · "
+       "ไม่มีอะไรต้องแก้ก็ไปขั้นต่อไปได้ทันที",
+    3: "<span class='step'>ขั้นที่ 3 (ข้ามได้)</span>เลือกหน้าตาตัวหนังสือบนคลิป ดูตัวอย่างทางขวา · "
+       "ปรับแล้วบันทึกให้เอง ครั้งต่อไปใช้แบบเดิมได้เลย",
+    4: "<span class='step'>ขั้นที่ 4</span>ติ๊กคลิปที่ต้องการ แล้วกดปุ่มสีส้ม <b>ทำคลิปที่เลือก</b> · "
+       "เสร็จแล้วคลิปจะขึ้นทางขวา กดดูและดาวน์โหลดได้",
+}
 
 with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as demo:
     state = gr.State(None)
@@ -1783,27 +1987,29 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
             auto_upd = gr.Checkbox(value=CFG.get("auto_update", True),
                                    label="อัปเดตอัตโนมัติทุกครั้งที่เปิดโปรแกรม")
 
-    with gr.Tabs() as tabs:
+    with gr.Tabs(elem_id="main-tabs") as tabs:
         # ---------------- ① analyze
-        with gr.Tab("① วิเคราะห์", id="analyze"):
+        with gr.Tab("① ใส่วิดีโอ", id="analyze"):
+            gr.HTML(STEP_TIPS[1], elem_classes="step-tip")
             with gr.Row():
                 with gr.Column(scale=2):
-                    video = gr.File(label="ไฟล์รีวิว (mp4/mov)", file_types=["video"])
-                    context = gr.Textbox(label="ข้อมูลสินค้า (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)", lines=2,
+                    video = gr.File(label="วิดีโอรีวิว (ไฟล์ mp4 หรือ mov)", file_types=["video"], elem_id="video-in")
+                    context = gr.Textbox(label="ข้อมูลสินค้า — ไม่ใส่ก็ได้ (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)", lines=2,
                                          placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee")
-                    n_clips = gr.Slider(1, 12, value=1, step=1, label="จำนวนคลิป",
-                                        info="ถ่ายหลายสินค้าในคลิปเดียว: ปล่อยไว้ที่ 1 ได้ ถ้าระบบพบหลายสินค้า "
-                                             "จะให้เลือกในแท็บ ② ว่าจะซอยเป็นสินค้าละคลิปไหม")
-                    with gr.Row():
-                        min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
-                        max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
-                    analyze_btn = gr.Button("วิเคราะห์", variant="primary", size="lg")
+                    analyze_btn = gr.Button("▶ เริ่มวิเคราะห์วิดีโอ", variant="primary", size="lg")
+                    with gr.Accordion("ตั้งค่าเพิ่มเติม: จำนวนคลิป และความยาวของคลิป (ไม่ต้องแตะก็ได้)", open=False):
+                        n_clips = gr.Slider(1, 12, value=1, step=1, label="จำนวนคลิป",
+                                            info="ถ่ายหลายสินค้าในคลิปเดียว: ปล่อยไว้ที่ 1 ได้ ถ้าระบบพบหลายสินค้า "
+                                                 "จะให้เลือกในแท็บ ② ว่าจะซอยเป็นสินค้าละคลิปไหม")
+                        with gr.Row():
+                            min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
+                            max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
                     with gr.Group():
                         proj_dd = gr.Dropdown(project.list_projects(), value=None,
                                               label="หรือเปิดงานเดิม (ทุกงานถูกบันทึกอัตโนมัติ)")
-                        with gr.Row():
-                            open_btn = gr.Button("เปิดงานนี้", size="sm")
-                            del_btn = gr.Button("ลบงานนี้", size="sm", variant="stop")
+                        with gr.Row(equal_height=True):
+                            open_btn = gr.Button("📂 เปิดงานนี้", scale=4)
+                            del_btn = gr.Button("ลบงานนี้", size="sm", variant="stop", scale=1, min_width=90)
                     del_ok = gr.Checkbox(visible=False)
                     with gr.Accordion("วิดีโอที่ส่งมาจากมือถือ", open=False):
                         gr.Markdown("ไฟล์ที่ส่งจากหน้ามือถือแบบ **ไม่ติ๊ก** \"ตัดและเรนเดอร์ให้เสร็จเอง\" จะมารออยู่ที่นี่ 36 ชั่วโมง "
@@ -1816,71 +2022,86 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     logbox = gr.Textbox(label="สถานะ", lines=16, max_lines=24, autoscroll=True)
 
         # ---------------- ② edit subtitles
-        with gr.Tab("② แก้ซับ", id="edit") as edit_tab:
+        with gr.Tab("② ตรวจและแก้", id="edit") as edit_tab:
+            with gr.Row(equal_height=True, elem_classes="step-row"):
+                with gr.Column(scale=5):
+                    gr.HTML(STEP_TIPS[2], elem_classes="step-tip")
+                with gr.Column(scale=1, min_width=330):
+                    next_style = gr.Button("ถัดไป: ขั้นที่ 3 สไตล์ซับ →", variant="primary", elem_classes="next-btn")
             with gr.Accordion("🛍️ สินค้าในวิดีโอนี้", open=True, visible=False) as prod_acc:
                 prod_html = gr.HTML()
                 prod_table = gr.Dataframe(headers=PROD_HEADERS, datatype=["str"] * len(PROD_HEADERS), interactive=True,
                                           wrap=True, static_columns=[0, 5, 6], elem_id="prod-table", show_label=False,
                                           column_widths=["4%", "21%", "13%", "21%", "17%", "9%", "15%"],
                                           max_height=300)
-                with gr.Row(equal_height=True, elem_id="stock-row"):
-                    stock_btn = gr.Button("📗 บันทึกสินค้าชุดนี้ลง Excel", size="sm", scale=0, min_width=230)
-                    stock_open_btn = gr.Button("เปิดไฟล์ Excel", size="sm", scale=0, min_width=130)
-                    with gr.Column(scale=1, min_width=260):
-                        stock_msg = gr.HTML(elem_classes="pd-foot")
+                with gr.Group(elem_id="stock-box"):
+                    gr.HTML("<b>📗 เก็บรายการสินค้าชุดนี้ลงไฟล์ Excel</b>", elem_classes="box-title")
+                    with gr.Row(equal_height=True, elem_id="stock-row"):
+                        stock_pick = gr.Dropdown([], value=None, label="ไฟล์ Excel ที่จะบันทึกลง", scale=4,
+                                                 min_width=260, filterable=False)
+                        stock_new = gr.Textbox(label="ชื่อไฟล์ใหม่", placeholder="เช่น สินค้าเดือนธันวาคม",
+                                               visible=False, scale=4, min_width=230, lines=1, max_lines=1)
+                        stock_btn = gr.Button("📗 บันทึกสินค้าชุดนี้ลง Excel", scale=4, min_width=280,
+                                              elem_id="stock-save")
+                        stock_open_btn = gr.Button("📂 เปิดไฟล์ Excel", scale=2, min_width=170)
+                    stock_msg = gr.HTML(elem_classes="pd-foot")
                 with gr.Row(equal_height=True):
                     split_pick = gr.CheckboxGroup([], value=[], scale=5, show_select_all=True,
                                                   label="ซอยเป็นสินค้าละคลิป: ติ๊กสินค้าที่อยากได้คลิป "
                                                         "(ความยาวคลิปใช้ค่าที่ตั้งไว้ในแท็บ ①)")
-                    split_btn = gr.Button("✂️ ตัดเป็นสินค้าละคลิป", variant="primary", scale=1, min_width=190)
+                    split_btn = gr.Button("✂️ ตัดเป็นสินค้าละคลิป", variant="primary", scale=1, min_width=270)
                 with gr.Row(equal_height=False):
                     with gr.Column(scale=3):
                         prod_gal = gr.Gallery(label="รูปสินค้าพร้อมราคา (คลิกรูปเพื่อเลือกสินค้า)", columns=5,
                                               height=330, object_fit="contain", interactive=False,
                                               elem_id="prod-gal")
                         with gr.Row(equal_height=True, elem_classes="toolbar"):
-                            prod_dd = gr.Dropdown([], value=None, label="สินค้าที่เลือก", scale=3)
+                            prod_dd = gr.Dropdown([], value=None, label="สินค้าที่เลือก", scale=4, min_width=230)
                             frame_btn = gr.Button("ใช้ภาพที่วิดีโอต้นฉบับหยุดอยู่ เป็นรูปของสินค้านี้", scale=4)
                             shots_btn = gr.Button("📸 ทำรูปสินค้าทุกชิ้น (ทำใหม่ทั้งหมด)", scale=4)
                     with gr.Column(scale=2):
                         all_post = gr.Textbox(label="โพสต์รวมทุกสินค้า (ทำจากตารางด้านบน)", lines=7, max_lines=12,
-                                              interactive=False, buttons=["copy"])
+                                              interactive=False, buttons=[])
+                        copy_all_btn = gr.Button("📋 คัดลอกโพสต์รวม", elem_id="copy-all", elem_classes="copy-btn")
                         prod_post = gr.Textbox(label=POST_LABEL, lines=5, max_lines=10, interactive=True,
-                                               buttons=["copy"])
+                                               buttons=[])
+                        copy_post_btn = gr.Button("📋 คัดลอกข้อความโพสต์ของสินค้านี้", elem_id="copy-post",
+                                                  elem_classes="copy-btn")
                         prod_files = gr.Files(label="ดาวน์โหลด (รูป .jpg + ข้อความ .txt)", height=120)
                 shot_t = gr.Number(value=-1, visible=False)
-            with gr.Row(equal_height=False):
-                with gr.Column(scale=2, elem_id="src-col", min_width=260):
-                    src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=430,
-                                         buttons=[])
-                with gr.Column(scale=5):
-                    gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · `|` คือจุดขึ้นบรรทัดใหม่บนจอ · "
-                                "คลิกช่อง **เวลา** เพื่อกระโดดไปท่อนนั้น (แถวที่กำลังพูดเป็นสีส้ม) · บันทึกอัตโนมัติ")
-                    with gr.Row(equal_height=True, elem_id="fix-row"):
-                        fix_old = gr.Textbox(show_label=False, container=False, scale=3, lines=1, max_lines=1,
-                                             placeholder="แทนคำนี้ทุกที่ในงาน เช่น คูก้า")
-                        fix_new = gr.Textbox(show_label=False, container=False, scale=3, lines=1, max_lines=1,
-                                             placeholder="ด้วยคำนี้ เช่น Kooka")
-                        fix_keep = gr.Checkbox(value=True, label="จำไว้ใช้กับงานต่อไป", container=False, scale=2,
-                                               min_width=170)
-                        fix_btn = gr.Button("แทนทั้งหมด", variant="primary", size="sm", scale=2, min_width=110)
-                    fix_msg = gr.HTML(UNSURE_KEY)
-                    with gr.Row(equal_height=True):
-                        clip_dd = gr.Dropdown([("ทุกคลิป", ALL_CLIPS)], value=ALL_CLIPS, scale=2, min_width=260,
-                                              label="ตารางแสดง (เลือกคลิปเดียวเพื่อแก้ทีละคลิป)")
-                        edit_info = gr.Markdown(_describe(None, None))
-                    with gr.Row(elem_classes="toolbar"):
-                        up_btn = gr.Button("⬆ เลื่อนท่อนขึ้น", size="sm")
-                        down_btn = gr.Button("⬇ เลื่อนท่อนลง", size="sm")
-                        delrow_btn = gr.Button("✕ ลบท่อน", size="sm")
-                        dup_btn = gr.Button("⧉ ทำสำเนาคลิป", size="sm")
-                        delclip_btn = gr.Button("✕ ลบคลิป", size="sm", variant="stop")
-                    table = gr.Dataframe(headers=HEADERS, datatype=["str"] * NCOL, interactive=True,
-                                         wrap=True, static_columns=[0, 1], elem_id="sub-table",
-                                         column_widths=["16%", "12%", "14%", "50%", "8%"], show_label=False,
-                                         max_height=360)
-            with gr.Column(elem_id="tl-dock"):  # stays at the bottom of the window, like an editor's timeline
-                gr.HTML(timeline.HTML, elem_id="ac-tl")
+            with gr.Column(elem_id="edit-zone"):
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=2, elem_id="src-col", min_width=260):
+                        src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=430,
+                                             buttons=[])
+                    with gr.Column(scale=5):
+                        gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · `|` คือจุดขึ้นบรรทัดใหม่บนจอ · "
+                                    "คลิกช่อง **เวลา** เพื่อกระโดดไปท่อนนั้น (แถวที่กำลังพูดเป็นสีส้ม) · บันทึกอัตโนมัติ")
+                        with gr.Row(equal_height=True, elem_id="fix-row"):
+                            fix_old = gr.Textbox(show_label=False, container=False, scale=3, lines=1, max_lines=1,
+                                                 placeholder="แทนคำนี้ทุกที่ในงาน เช่น คูก้า")
+                            fix_new = gr.Textbox(show_label=False, container=False, scale=3, lines=1, max_lines=1,
+                                                 placeholder="ด้วยคำนี้ เช่น Kooka")
+                            fix_keep = gr.Checkbox(value=True, label="จำไว้ใช้กับงานต่อไป", container=False, scale=2,
+                                                   min_width=170)
+                            fix_btn = gr.Button("แทนทั้งหมด", variant="primary", size="sm", scale=2, min_width=110)
+                        fix_msg = gr.HTML(UNSURE_KEY)
+                        with gr.Row(equal_height=True):
+                            clip_dd = gr.Dropdown([("ทุกคลิป", ALL_CLIPS)], value=ALL_CLIPS, scale=2, min_width=260,
+                                                  label="ตารางแสดง (เลือกคลิปเดียวเพื่อแก้ทีละคลิป)")
+                            edit_info = gr.Markdown(_describe(None, None))
+                        with gr.Row(elem_classes="toolbar"):
+                            up_btn = gr.Button("⬆ เลื่อนท่อนขึ้น", size="sm")
+                            down_btn = gr.Button("⬇ เลื่อนท่อนลง", size="sm")
+                            delrow_btn = gr.Button("✕ ลบท่อน", size="sm")
+                            dup_btn = gr.Button("⧉ ทำสำเนาคลิป", size="sm")
+                            delclip_btn = gr.Button("✕ ลบคลิป", size="sm", variant="stop")
+                        table = gr.Dataframe(headers=HEADERS, datatype=["str"] * NCOL, interactive=True,
+                                             wrap=True, static_columns=[0, 1], elem_id="sub-table",
+                                             column_widths=["16%", "12%", "14%", "50%", "8%"], show_label=False,
+                                             max_height=360)
+                with gr.Column(elem_id="tl-dock"):  # stays at the bottom of the window, like an editor's timeline
+                    gr.HTML(timeline.HTML, elem_id="ac-tl")
             tl_data = gr.Textbox(visible=False)
             mk_data = gr.Textbox(visible=False)
             tl_cmd = gr.Textbox(visible=False)
@@ -1935,6 +2156,11 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
 
         # ---------------- ③ style
         with gr.Tab("③ สไตล์ซับ", id="style"):
+            with gr.Row(equal_height=True, elem_classes="step-row"):
+                with gr.Column(scale=5):
+                    gr.HTML(STEP_TIPS[3], elem_classes="step-tip")
+                with gr.Column(scale=1, min_width=330):
+                    next_render = gr.Button("ถัดไป: ขั้นที่ 4 ทำคลิป →", variant="primary", elem_classes="next-btn")
             with gr.Row(equal_height=False):
                 with gr.Column(scale=3, elem_classes="compact"):
                   with gr.Row(equal_height=True, elem_id="profile-row"):
@@ -2026,30 +2252,36 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     pos_go = gr.Button("pos", elem_id="pos-go", elem_classes="ac-hidden")
 
         # ---------------- ④ render
-        with gr.Tab("④ เรนเดอร์", id="render") as render_tab:
+        with gr.Tab("④ ทำคลิป", id="render") as render_tab:
+            with gr.Row(equal_height=True, elem_classes="step-row"):
+                with gr.Column(scale=5):
+                    gr.HTML(STEP_TIPS[4], elem_classes="step-tip")
+                with gr.Column(scale=1, min_width=330):
+                    next_post = gr.Button("ถัดไป: ขั้นที่ 5 โพสต์ →", variant="primary", elem_classes="next-btn")
             with gr.Row(equal_height=False):
                 with gr.Column(scale=2):
-                    render_pick = gr.CheckboxGroup([], value=[], label="คลิปที่จะเรนเดอร์", show_select_all=True)
-                    cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)",
-                                         placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
-                    music = gr.File(label="เพลงประกอบ (ไม่ใส่ก็ได้ ใช้เพลงที่มีสิทธิ์ใช้)", file_types=["audio"])
+                    render_pick = gr.CheckboxGroup([], value=[], label="คลิปที่จะทำ (ติ๊กคลิปที่ต้องการ)", show_select_all=True)
                     with gr.Row():
-                        subtitles = gr.Checkbox(value=True, label="ซับ")
-                        use_sfx = gr.Checkbox(value=True, label="เสียงเอฟเฟค")
-                        zoom = gr.Checkbox(value=True, label="ซูม")
-                        mouth = gr.Checkbox(value=bool(CFG.get("trim_mouth", True)), label="ตัดเสียงปาก")
-                    with gr.Row():
-                        render_btn = gr.Button("เรนเดอร์คลิปที่เลือก", variant="primary", size="lg", scale=3)
-                        folder_btn = gr.Button("เปิดโฟลเดอร์งาน", scale=1)
-                    long_btn = gr.Button("🎞️ เรนเดอร์รวมเป็นคลิปยาว")
-                    gr.Markdown("**คลิปยาว** = คลิปที่ติ๊กไว้ต่อกันเป็นไฟล์เดียว `long.mp4` เรียงตามลำดับในวิดีโอต้นฉบับ "
-                                "(ติ๊กไม่ถึง 2 คลิป = รวมทุกคลิป) · ป้ายฮุกขึ้นตอนเริ่มแต่ละคลิป ป้าย CTA ขึ้นครั้งเดียว"
-                                "ตอนท้าย · คลิปสั้นเดิมไม่ถูกแตะ\n\n**เรนเดอร์ซ้ำไม่ทับของเก่า** = ทุกรอบได้ไฟล์ชื่อใหม่ "
-                                "(`clip01.mp4` → `clip01_v2.mp4` → ...) ไฟล์รอบก่อนยังอยู่ครบ เรียงจากเก่าไปใหม่\n\n"
-                                "**ตัดเสียงปาก** = เริ่มแต่ละท่อนตรงที่เสียงพูดเริ่มจริง "
-                                "เสียงจ๊อบแจ๊บ ลมหายใจ และช่วงเงียบก่อนคำแรกจึงหายไป (คลิปสั้นลงเล็กน้อย · "
-                                "ฟังผลได้ที่ปุ่ม ▶ เล่นตามที่ตัด ในแท็บ ②)", elem_classes="pd-foot")
+                        render_btn = gr.Button("▶ ทำคลิปที่เลือก (เรนเดอร์)", variant="primary", size="lg", scale=3)
+                        folder_btn = gr.Button("📂 เปิดโฟลเดอร์งาน", scale=1)
                     render_log = gr.Textbox(label="สถานะ", lines=8, max_lines=16, autoscroll=True)
+                    with gr.Accordion("ตัวเลือกเพิ่มเติม: เพลงประกอบ · ข้อความ CTA · รวมเป็นคลิปยาว (ไม่ต้องแตะก็ได้)", open=False):
+                        cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)",
+                                             placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
+                        music = gr.File(label="เพลงประกอบ (ไม่ใส่ก็ได้ ใช้เพลงที่มีสิทธิ์ใช้)", file_types=["audio"])
+                        with gr.Row():
+                            subtitles = gr.Checkbox(value=True, label="ซับ")
+                            use_sfx = gr.Checkbox(value=True, label="เสียงเอฟเฟค")
+                            zoom = gr.Checkbox(value=True, label="ซูม")
+                            mouth = gr.Checkbox(value=bool(CFG.get("trim_mouth", True)), label="ตัดเสียงปาก")
+                        long_btn = gr.Button("🎞️ เรนเดอร์รวมเป็นคลิปยาว")
+                        gr.Markdown("**คลิปยาว** = คลิปที่ติ๊กไว้ต่อกันเป็นไฟล์เดียว `long.mp4` เรียงตามลำดับในวิดีโอต้นฉบับ "
+                                    "(ติ๊กไม่ถึง 2 คลิป = รวมทุกคลิป) · ป้ายฮุกขึ้นตอนเริ่มแต่ละคลิป ป้าย CTA ขึ้นครั้งเดียว"
+                                    "ตอนท้าย · คลิปสั้นเดิมไม่ถูกแตะ\n\n**เรนเดอร์ซ้ำไม่ทับของเก่า** = ทุกรอบได้ไฟล์ชื่อใหม่ "
+                                    "(`clip01.mp4` → `clip01_v2.mp4` → ...) ไฟล์รอบก่อนยังอยู่ครบ เรียงจากเก่าไปใหม่\n\n"
+                                    "**ตัดเสียงปาก** = เริ่มแต่ละท่อนตรงที่เสียงพูดเริ่มจริง "
+                                    "เสียงจ๊อบแจ๊บ ลมหายใจ และช่วงเงียบก่อนคำแรกจึงหายไป (คลิปสั้นลงเล็กน้อย · "
+                                    "ฟังผลได้ที่ปุ่ม ▶ เล่นตามที่ตัด ในแท็บ ②)", elem_classes="pd-foot")
                 with gr.Column(scale=3):
                     gallery = gr.Gallery(label="คลิปที่ได้", columns=3, height=620, object_fit="contain")
                     files = gr.Files(label="ดาวน์โหลด (mp4 + แคปชัน .txt)")
@@ -2090,7 +2322,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     mk_push = dict(fn=None, inputs=[mk_data], outputs=None,
                    js="(d) => { try { window.acMarks = JSON.parse(d || '{}'); } catch (e) { window.acMarks = {}; } }")
     PD_OUTS = [prod_acc, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post,
-               stock_msg]
+               stock_msg, stock_pick, stock_new]
     pd_sync = dict(fn=products_view, inputs=[state, prod_dd], outputs=PD_OUTS, show_progress="hidden")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
                       show_progress_on=logbox).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push).then(
@@ -2132,8 +2364,14 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     prod_table.input(products_edit, [state, prod_table, split_pick, prod_dd],
                      [state, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post,
                       stock_msg], show_progress="hidden")
-    stock_btn.click(save_stock, state, [state, stock_msg], show_progress="minimal")
-    stock_open_btn.click(open_stock, None, None, show_progress="hidden")
+    XL_IO = dict(fn=save_stock, inputs=[state, stock_pick, stock_new],
+                 outputs=[state, stock_msg, stock_pick, stock_new], show_progress="minimal")
+    stock_btn.click(**XL_IO)
+    stock_new.submit(**XL_IO)  # Enter in the box for the name of a new file saves as well
+    stock_pick.input(pick_stock, [state, stock_pick], [state, stock_msg, stock_new], show_progress="hidden")
+    stock_open_btn.click(open_stock, [state, stock_pick], None, show_progress="hidden")
+    copy_all_btn.click(copied, all_post, None, js=COPY_JS % "copy-all", show_progress="hidden")
+    copy_post_btn.click(copied, prod_post, None, js=COPY_JS % "copy-post", show_progress="hidden")
     shots_btn.click(make_shots, [state, prod_dd], [state, *PD_OUTS], show_progress_on=prod_gal)
     prod_gal.select(shot_pick, state, prod_dd, show_progress="hidden").then(
         show_post, [state, prod_dd], prod_post, show_progress="hidden")
@@ -2210,6 +2448,10 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                    [render_log, state, render_pick, gallery, files, notes], show_progress_on=render_log)
     folder_btn.click(open_folder, state, None)
 
+    # ---- the way on to the next step: the button at the top of a step opens the next one
+    for _btn, _to in ((next_style, "style"), (next_render, "render"), (next_post, "post")):
+        _btn.click(lambda to=_to: gr.Tabs(selected=to), None, tabs, show_progress="hidden")
+
     # ---- ⑤ post, ⑥ phone
     demo.load(post.on_load, None, post.load_outs, show_progress="hidden")
     demo.load(mobile.on_load, None, mobile.load_outs, show_progress="hidden")
@@ -2245,5 +2487,5 @@ if __name__ == "__main__":
         preload_whisper(CFG["whisper_model"], lambda m: print(f"[AutoClip] {m}", flush=True))
     if not RESTARTED:  # after an update the page that is open reloads itself: no second window
         window.open_when_ready(URL, WINDOW_PROFILE, CFG.get("own_window", True))
-    demo.queue().launch(inbrowser=False, server_port=7860, css=CSS, head=HEAD,
+    demo.queue().launch(inbrowser=False, server_port=7860, css=CSS, head=HEAD, theme=THEME,
                         allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])

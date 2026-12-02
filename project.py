@@ -97,7 +97,8 @@ def add_clip(proj, clip, after=None):
 
 
 def save(proj):
-    data = {k: v for k, v in proj.items() if k not in ("dir", "rows", "undo", "only")}
+    # "xl": the Excel list chosen on screen for this sitting - not part of the work
+    data = {k: v for k, v in proj.items() if k not in ("dir", "rows", "undo", "only", "xl")}
     src = proj.get("src") or ""
     if src and os.path.dirname(os.path.abspath(src)) == os.path.abspath(proj["dir"]):
         data["src"] = os.path.basename(src)  # relative, so the outputs folder can be moved

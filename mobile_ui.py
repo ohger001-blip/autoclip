@@ -10,7 +10,6 @@ import types
 
 import gradio as gr
 
-import accounts
 import phone
 import post_guides
 import watch
@@ -167,7 +166,6 @@ def tick_only_here(evt: gr.SelectData):
 # ---------------------------------------------------------------- UI
 def build(tabs):
     """Create the tab inside the current gr.Tabs() `tabs`. Returns what app.py needs for the page-load event."""
-    cfg = load_settings()
     w_folder, w_clips, w_length, w_awake = _watch_options()
     with gr.Tab(TAB, id="mobile") as tab:
         gr.Markdown(INTRO)
@@ -177,16 +175,16 @@ def build(tabs):
                     gr.Markdown("### 📱 อยู่บ้าน — หน้ามือถือ (Wi-Fi เดียวกับคอม)")
                     phone_box = gr.HTML("", elem_id="phone-box")
                     with gr.Row():
-                        phone_on_btn = gr.Button("เปิดหน้าสำหรับมือถือ", size="sm", variant="primary")
-                        phone_off_btn = gr.Button("ปิดหน้ามือถือ", size="sm", visible=False)
-                        phone_key_btn = gr.Button("เปลี่ยนลิงก์ใหม่", size="sm", visible=False)
+                        phone_on_btn = gr.Button("เปิดหน้าสำหรับมือถือ", variant="primary")
+                        phone_off_btn = gr.Button("ปิดหน้ามือถือ", visible=False)
+                        phone_key_btn = gr.Button("เปลี่ยนลิงก์ใหม่", visible=False)
                     phone_ok = gr.Checkbox(visible=False)
-                    with gr.Accordion("วิธีใช้หน้ามือถือ", open=not accounts.get("phone").get("enabled")):
+                    with gr.Accordion("📖 วิธีใช้หน้ามือถือ — กดเพื่ออ่าน", open=False):
                         gr.Markdown(post_guides.PHONE)
                 gr.Markdown("### งานที่ส่งเข้ามา (24 ชั่วโมงล่าสุด)")
                 jobs_box = gr.Markdown(jobs_md(), elem_id="mobile-jobs")
-                gr.Markdown("### การตั้งค่าที่ใช้กับงานจากมือถือ")
-                gr.Markdown(SETTINGS_NOTE, elem_id="mobile-settings")
+                with gr.Accordion("📖 งานจากมือถือใช้การตั้งค่าอะไรบ้าง — กดเพื่ออ่าน", open=False):
+                    gr.Markdown(SETTINGS_NOTE, elem_id="mobile-settings")
             with gr.Column():
                 with gr.Column(elem_id="watch-panel"):
                     gr.Markdown("### ☁️ นอกบ้าน — ส่งวิดีโอและรับคลิปผ่าน Google Drive")
@@ -200,11 +198,11 @@ def build(tabs):
                         watch_length = gr.Dropdown(WATCH_LENGTHS, value=w_length, label="ความยาว", min_width=150)
                     watch_awake = gr.Checkbox(w_awake, label="กันคอมเข้าโหมดสลีปเองระหว่างเฝ้า (จอดับได้ตามปกติ)")
                     with gr.Row():
-                        watch_find_btn = gr.Button("ค้นหา Google Drive ในเครื่องนี้", size="sm")
-                        watch_on_btn = gr.Button("เริ่มเฝ้าโฟลเดอร์", size="sm", variant="primary")
-                        watch_off_btn = gr.Button("หยุดเฝ้า", size="sm", visible=False)
+                        watch_find_btn = gr.Button("ค้นหา Google Drive ในเครื่องนี้", scale=3, min_width=300)
+                        watch_on_btn = gr.Button("เริ่มเฝ้าโฟลเดอร์", variant="primary", scale=2, min_width=180)
+                        watch_off_btn = gr.Button("หยุดเฝ้า", scale=2, min_width=180, visible=False)
                     watch_asked = gr.State("")
-                    with gr.Accordion("วิธีตั้งค่าและใช้งาน Google Drive", open=not cfg.get("watch_on")):
+                    with gr.Accordion("📖 วิธีตั้งค่าและใช้งาน Google Drive — กดเพื่ออ่าน", open=False):
                         gr.Markdown(post_guides.WATCH)
         timer = gr.Timer(10, active=False)
 

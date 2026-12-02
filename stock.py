@@ -1,4 +1,6 @@
-"""The stock list: the products of every video in ONE Excel file that the seller keeps working in.
+"""The stock list: the products of the videos in an Excel file that the seller keeps working in - one file for
+every video unless the seller starts another (a list per month, per shop ...). A work goes into the list it was
+saved into before, else into the one that was used last.
 
 A row per product: date | name | details / flaws | price | status - "ยังไม่ขาย" until the seller sets "ขายแล้ว" in
 Excel. The last column (hidden) says which work and product a row comes from, so saving a work again finds its own
@@ -26,6 +28,16 @@ WIDTHS = [13, 34, 54, 13, 13, 46]
 UNSOLD, SOLD = "ยังไม่ขาย", "ขายแล้ว"
 BACKUP = os.path.join(APP_DIR, "cache", "stock-backup.xlsx")
 ROOM = 5000  # rows the status list and the colour of sold rows are prepared for
+NEW = "+new"  # stands for "a new file" where a list is chosen
+
+
+class BadName(Exception):
+    """A name for a new list that cannot be used: "empty", "chars", "long", or "taken" (a workbook of that name is
+    there and is not one of our lists)."""
+
+
+class Foreign(Exception):
+    """A workbook that is not one of our lists. It is never written to."""
 
 
 class Locked(Exception):
@@ -71,6 +83,150 @@ def path(cfg=None):
     import project
 
     return os.path.join(project.OUT_ROOT, FILE_NAME)
+
+
+def home(cfg=None):
+    """The folder the lists are kept in: outputs/, or where "stock_file" points."""
+    return os.path.dirname(path(cfg)) or "."
+
+
+def _key(p):
+    """What a list is known by: its file name (the folder may move, e.g. into Google Drive)."""
+    return os.path.normcase(os.path.basename(str(p or "")))
+
+
+def label(p):
+    """A list as the seller knows it: the file name without .xlsx."""
+    name = os.path.basename(str(p))
+    return name[:-5] if name.lower().endswith(".xlsx") else name
+
+
+_SEEN = {}  # (file, when it changed, its size) -> whether that workbook is one of our lists
+
+
+def is_list(p):
+    """True for a workbook with our list in it, False for any other, None when it cannot be looked into right now.
+    Read from the outside of the file (the names of its sheets, its texts), without loading it."""
+    import zipfile
+
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    mark = (os.path.normcase(os.path.abspath(p)), st.st_mtime_ns, st.st_size)
+    if mark in _SEEN:
+        return _SEEN[mark]
+    try:
+        with zipfile.ZipFile(p) as z:
+            ours = f'name="{SHEET}"' in z.read("xl/workbook.xml").decode("utf-8", "replace")
+            if not ours:  # the sheet was renamed: our heading of the reference column still tells
+                names, texts = z.namelist(), "xl/sharedStrings.xml"
+                if texts in names and z.getinfo(texts).file_size < 8_000_000:  # where Excel keeps every text
+                    ours = HEADERS[KEY] in z.read(texts).decode("utf-8", "replace")
+                for n in names:  # a file only this program wrote has them in the sheet, the headings at its start
+                    if not ours and n.startswith("xl/worksheets/") and n.endswith(".xml"):
+                        with z.open(n) as f:
+                            ours = HEADERS[KEY] in f.read(200_000).decode("utf-8", "replace")
+    except (zipfile.BadZipFile, KeyError):
+        ours = False
+    except OSError:
+        return None
+    if len(_SEEN) > 200:
+        _SEEN.clear()
+    _SEEN[mark] = ours
+    return ours
+
+
+def lists(cfg=None, known=()):
+    """The lists there are to choose from, the one written last first: [full path]. A workbook in the folder is one
+    only when our list is in it - the program never offers to write into the seller's other Excel files. The
+    standard list is always among them, also before it exists (the first save makes it). `known`: names of lists
+    that stay on offer while they cannot be looked into (busy for a moment)."""
+    folder, std = home(cfg), path(cfg)
+    known = {_key(k) for k in known if k}
+    found = {}
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(folder, n)
+        if n.startswith("~") or not n.lower().endswith(".xlsx") or not os.path.isfile(p):
+            continue
+        ours = is_list(p)
+        if ours or _key(p) == _key(std) or (ours is None and _key(p) in known):
+            found[_key(p)] = p
+
+    def changed(p):
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return 0
+
+    out = sorted(found.values(), key=changed, reverse=True)
+    return out if _key(std) in found else out + [std]
+
+
+_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+
+def new_path(cfg, name):
+    """The full path of a list of this name in the folder of the lists (it may be there already: then it is that
+    list). Raises BadName."""
+    n = str(name or "").strip()
+    if n.lower().endswith(".xlsx"):
+        n = n[:-5]
+    n = n.strip().rstrip(". ")
+    if not n:
+        raise BadName("empty")
+    if _BAD.search(n) or n.startswith("~") or n.lower() in _RESERVED:
+        raise BadName("chars")
+    if len(n) > 80:
+        raise BadName("long")
+    p = os.path.join(home(cfg), n + ".xlsx")
+    if os.path.isfile(p) and _key(p) != _key(path(cfg)) and is_list(p) is False:
+        raise BadName("taken")
+    return p
+
+
+def records(proj):
+    """What this work has written into which list: {file name: {"at", "file", "rows"}}. A work that was saved by
+    v1.23 knows of one list only."""
+    st = (proj or {}).get("stock") or {}
+    if isinstance(st.get("files"), dict):
+        return st["files"]
+    if st.get("file") and "rows" in st:
+        return {_key(st["file"]): {"at": st.get("at"), "file": st["file"], "rows": st.get("rows") or {}}}
+    return {}
+
+
+def record(proj, target):
+    """What this work has written into one list ({} = nothing yet)."""
+    return records(proj).get(_key(target)) or {}
+
+
+def pick(proj, cfg=None, files=None):
+    """The list a work goes into unless the seller chooses another: the one it was saved into last, else the one
+    that was used last (by any work), else the standard one."""
+    files = lists(cfg) if files is None else files
+    by = {_key(p): p for p in files}
+    recs = records(proj)
+    for k in sorted(recs, key=lambda k: recs[k].get("at") or 0, reverse=True):
+        if k in by and os.path.isfile(by[k]):
+            return by[k]
+    last = _key((cfg or {}).get("stock_last"))
+    if last and last in by and os.path.isfile(by[last]):
+        return by[last]
+    return path(cfg)
+
+
+def backup_of(target, cfg=None):
+    """Where a list as it was before the last change is kept: cache/stock-backup.xlsx for the standard list,
+    cache/stock-backup-<name>.xlsx for any other."""
+    if _key(target) == _key(path(cfg)):
+        return BACKUP
+    return os.path.join(os.path.dirname(BACKUP), f"stock-backup-{label(target)}.xlsx")
 
 
 _STAMP = re.compile(r"(?<!\d)(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?:[-_ T.]?\d{6}\d*)?(?!\d)")
@@ -127,9 +283,10 @@ def _written(r):
     return [r["name"], r["detail"], r["price"]]
 
 
-def pending(proj):
-    """(written as they are now, new or changed since they were written) - counts of this work's products."""
-    last = (proj.get("stock") or {}).get("rows") or {}
+def pending(proj, target=None):
+    """(written as they are now, new or changed since they were written) - counts of this work's products, for one
+    list (the one that was written last when none is named)."""
+    last = (record(proj, target) if target else proj.get("stock") or {}).get("rows") or {}
     rows = rows_of(proj)
     same = sum(1 for r in rows if last.get(r["pid"]) == _written(r))
     return same, len(rows) - same
@@ -211,14 +368,15 @@ def _columns(ws):
     return cols, last
 
 
-def save(proj, cfg=None, now=None):
-    """Put the products of this work into the stock list.
+def save(proj, cfg=None, now=None, target=None):
+    """Put the products of this work into a stock list: `target`, else the standard one.
 
     Returns {"path", "added", "updated", "same", "gone", "other"}: rows written new, rows refreshed, rows that
     were there already, rows the seller has deleted (they stay out), and rows that an earlier analysis of the same
     video put there under another name (possible doubles - only the seller can tell).
-    The work remembers what it wrote (proj["stock"]); the caller saves the work.
-    Raises Locked (file open in Excel), Broken (not a workbook), NoExcel (openpyxl missing).
+    The work remembers what it wrote into which list (proj["stock"]); the caller saves the work.
+    Raises Locked (file open in Excel), Broken (not a workbook), Foreign (a workbook that is not a list of ours),
+    NoExcel (openpyxl missing).
 
     The same video analysed once more is a new work with the same products: a product whose row is there from
     the earlier work (same video, same day, same name) takes that row over instead of getting a second one.
@@ -227,10 +385,12 @@ def save(proj, cfg=None, now=None):
     from openpyxl.styles import Alignment
     from openpyxl.utils import get_column_letter
 
-    target = path(cfg)
+    target = target or path(cfg)
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     exists = os.path.isfile(target)
     if exists:
+        if _key(target) != _key(path(cfg)) and is_list(target) is False:
+            raise Foreign(target)
         try:
             wb = xl.load_workbook(target)
         except PermissionError as e:
@@ -273,7 +433,7 @@ def save(proj, cfg=None, now=None):
         if (earlier != proj["name"] and _video(earlier) == _video(proj["name"])
                 and _day(ws.cell(row, col(DATE)).value) == day):
             twins.setdefault(_flat(ws.cell(row, col(NAME)).value), []).append(row)
-    before = (proj.get("stock") or {}).get("rows") or {}
+    before = record(proj, target).get("rows") or {}  # what this work wrote into THIS list
     added = updated = same = taken = gone = 0
     for r in rows:
         row, new, old = where.get(r["key"]), _written(r), before.get(r["pid"])
@@ -312,8 +472,9 @@ def save(proj, cfg=None, now=None):
         try:
             wb.save(tmp)
             if exists:
-                os.makedirs(os.path.dirname(BACKUP), exist_ok=True)
-                shutil.copy2(target, BACKUP)
+                keep = backup_of(target, cfg)
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                shutil.copy2(target, keep)
             os.replace(tmp, target)
         except PermissionError as e:
             raise Locked(str(e))
@@ -323,6 +484,9 @@ def save(proj, cfg=None, now=None):
                     os.remove(tmp)
             except OSError:
                 pass
-    proj["stock"] = {"at": now or time.time(), "file": target, "rows": {r["pid"]: _written(r) for r in rows}}
+    at, written = now or time.time(), {r["pid"]: _written(r) for r in rows}
+    recs = dict(records(proj))
+    recs[_key(target)] = {"at": at, "file": target, "rows": written}
+    proj["stock"] = {"at": at, "file": target, "rows": written, "files": recs}  # the first three: the last save
     return {"path": target, "added": added, "updated": updated, "same": same, "gone": gone,
             "other": sum(len(v) for v in twins.values())}

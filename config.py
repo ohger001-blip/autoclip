@@ -80,8 +80,12 @@ DEFAULTS = {
     # Tab ②: words the speech-to-text gave a lower probability than this get a red background (0 = never)
     "unsure_below": 0.6,
     # The Excel stock list (stock.py). "" = outputs/รายการสินค้า.xlsx; else a folder (e.g. one that Google Drive
-    # keeps in sync, to read the list on the phone) or a full .xlsx path
+    # keeps in sync, to read the list on the phone) or a full .xlsx path. More lists (made in tab ②) live in the
+    # same folder
     "stock_file": "",
+    # The list the products were saved into last (a file name in that folder): what the next work is offered
+    # first. Written by the program
+    "stock_last": "",
 }
 
 
