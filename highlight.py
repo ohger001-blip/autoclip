@@ -20,6 +20,8 @@ TOOL = {
                         "name": {"type": "string", "description": "Product name as spoken (brand / model if said), short"},
                         "price": {"type": "string", "description": "Selling price exactly as spoken, e.g. '12,500 บาท' or '2 ชิ้น 300 บาท'. Empty string when no price was said for this product. Never guess."},
                         "note": {"type": "string", "description": "One short Thai line: the main selling point or promotion that was spoken, max ~40 chars. Empty if none."},
+                        "post": {"type": "string", "description": "Ready-to-post Thai social media text for this product alone, 2-4 short lines: what it is, the selling points that were spoken, and the price exactly as spoken (leave the price out when none was said). Friendly tone, 1-3 emoji allowed, no hashtags. Never invent facts."},
+                        "hashtags": {"type": "array", "items": {"type": "string"}, "description": "3-5 hashtags for this product"},
                         "first_id": {"type": "integer", "description": "id of the first phrase where the reviewer talks about this product"},
                         "last_id": {"type": "integer", "description": "id of the last phrase about this product"},
                     },
@@ -100,19 +102,8 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syll
     data = _ask(client, model, user, log)
 
     by_id = {p["id"]: p for p in phrases}
-    clips = []
-    for c in data.get("clips", []):
-        seen, kept = set(), []
-        for ph in c.get("phrases", []):
-            pid = ph.get("id")
-            if pid in by_id and pid not in seen:
-                seen.add(pid)
-                kept.append({"id": pid, "text": _fix_breaks((ph.get("text") or by_id[pid]["text"]).strip(), syllables)})
-        if kept:
-            c["phrases"] = kept
-            c["duration"] = round(sum(by_id[p["id"]]["e"] - by_id[p["id"]]["s"] for p in kept), 1)
-            clips.append(c)
-    log(f"Claude เลือกได้ {len(clips)} คลิป: " + ", ".join(f"{c['title']} ({c['duration']}s)" for c in clips))
+    clips = _clean_clips(data, by_id, syllables)
+    log(f"Claude เลือกได้ {len(clips)} คลิป: " + ", ".join(f"{c.get('title', '')} ({c['duration']}s)" for c in clips))
     products = clean_products(data.get("products"), by_id)
     if products:
         log(f"พบสินค้า {len(products)} รายการ: " + ", ".join(
@@ -132,8 +123,130 @@ def clean_products(raw, by_id):
         a, b = (a if a is not None else b), (b if b is not None else a)
         if a is not None and by_id[a]["s"] > by_id[b]["s"]:
             a, b = b, a
+        tags = p.get("hashtags") if isinstance(p.get("hashtags"), list) else []
         out.append({"name": str(p["name"]).strip()[:80], "price": str(p.get("price") or "").strip()[:60],
-                    "note": str(p.get("note") or "").strip()[:80], "first_id": a, "last_id": b})
+                    "note": str(p.get("note") or "").strip()[:80], "first_id": a, "last_id": b,
+                    "post": str(p.get("post") or "").strip()[:700],
+                    "hashtags": [str(h).strip()[:40] for h in tags if str(h).strip()][:8]})
+    return out
+
+
+def _clean_clips(data, by_id, syllables):
+    """Claude's clips, checked: only phrases that exist, each once, with line breaks; clips left empty are dropped."""
+    clips = []
+    for c in data.get("clips") or []:
+        if not isinstance(c, dict):
+            continue
+        seen, kept = set(), []
+        for ph in c.get("phrases") or []:
+            pid = ph.get("id") if isinstance(ph, dict) else None
+            if pid in by_id and pid not in seen:
+                seen.add(pid)
+                kept.append({"id": pid, "text": _fix_breaks((ph.get("text") or by_id[pid]["text"]).strip(), syllables)})
+        if kept:
+            c["phrases"] = kept
+            c["duration"] = round(sum(by_id[p["id"]]["e"] - by_id[p["id"]]["s"] for p in kept), 1)
+            clips.append(c)
+    return clips
+
+
+def _flat(name):
+    return "".join(str(name or "").lower().split())
+
+
+def product_clips(phrases, products, min_s, max_s, context, model, log=print, syllables=6, glossary_note=""):
+    """One clip for each of the given products of a video that presents several.
+
+    products: [{"name", "price", "first_id", "last_id"}]. Returns the usable clips; each names its "product"
+    exactly as in the list.
+    """
+    by_id = {p["id"]: p for p in phrases}
+    lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
+    want = []
+    for n, p in enumerate(products, 1):
+        where = (f"phrases [{p['first_id']}] to [{p['last_id']}]"
+                 if p.get("first_id") in by_id and p.get("last_id") in by_id else "find it in the transcript")
+        want.append(f"{n}. {p['name']} - {where}" + (f", price as spoken: {p['price']}" if p.get("price") else ""))
+    user = (
+        f"Product context from the seller (may be empty): {context or '-'}\n\n"
+        f"This video presents several products. Make exactly {len(products)} clip(s): ONE clip for EACH product "
+        f"listed here, in this order, each {min_s}-{max_s} seconds long.\n" + "\n".join(want) + "\n"
+        "Build every clip from the phrases where the reviewer talks about that product (normally inside the range "
+        "given); do not mix other products in. If a product has less material than the minimum length, make its "
+        "clip as long as its own material allows instead of padding it.\n"
+        "Set each clip's \"product\" to the product name exactly as written above. Leave \"products\" an empty list.\n"
+        f"Subtitle lines: about {syllables} Thai syllables each.\n"
+        + (glossary_note + "\n" if glossary_note else "")
+        + f"\nTranscript phrases:\n{lines}"
+    )
+    log(f"ให้ Claude ตัดคลิปของสินค้า {len(products)} รายการ…")
+    data = _ask(anthropic.Anthropic(), model, user, log)
+    clips = _clean_clips(data, by_id, syllables)
+    names = [p["name"] for p in products]
+    for i, c in enumerate(clips):
+        hit = next((n for n in names if _flat(n) == _flat(c.get("product"))), None)
+        if hit is None and len(clips) == len(names):
+            hit = names[i]  # same count, same order: the clip belongs to the product in that place
+        if hit is not None:
+            c["product"] = hit
+    return clips
+
+
+SHOT_TOOL = {
+    "name": "submit_shots",
+    "description": "Submit the best frame of each product.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "shots": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "product": {"type": "integer", "description": "Product number as given"},
+                        "frame": {"type": "integer", "description": "Number of the chosen frame of that product, as given (1 = the first)"},
+                        "visible": {"type": "boolean", "description": "false when none of the frames really shows the product"},
+                    },
+                    "required": ["product", "frame"],
+                },
+            },
+        },
+        "required": ["shots"],
+    },
+}
+
+SHOT_SYSTEM = """You choose product pictures for a Thai online seller. For each product you get several frames taken
+from the seller's own video; a line 'Product N (name), frame K:' comes before every frame. For every product pick the
+ONE frame that works best as its product picture: the product itself is large and fully in view, sharp (not blurred
+by movement), well lit, and not covered by a hand or anything else. A frame that only shows the presenter talking is
+a poor choice. If no frame shows the product, still pick the least bad one and set visible to false.
+Answer with one entry per product."""
+
+
+def pick_shots(groups, model, log=print):
+    """Let Claude look at the frames of each product and say which one shows it best.
+
+    groups: [{"n": product number, "name": str, "frames": [JPEG bytes, ...]}].
+    Returns {n: (index of the best frame from 0, whether the product is really visible)}.
+    """
+    import base64
+
+    content = [{"type": "text", "text": "Pick the best picture of each product."}]
+    for g in groups:
+        for k, jpg in enumerate(g["frames"], 1):
+            content.append({"type": "text", "text": f"Product {g['n']} ({g['name']}), frame {k}:"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                         "data": base64.standard_b64encode(jpg).decode("ascii")}})
+    data = _ask(anthropic.Anthropic(), model, content, log, system=SHOT_SYSTEM, tool=SHOT_TOOL, key="shots")
+    sizes = {g["n"]: len(g["frames"]) for g in groups}
+    out = {}
+    for s in data.get("shots") or []:
+        try:
+            n, k = int(s.get("product")), int(s.get("frame"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if n in sizes and 1 <= k <= sizes[n] and n not in out:
+            out[n] = (k - 1, s.get("visible") is not False)
     return out
 
 
@@ -220,6 +333,11 @@ def propose_hooks(phrases, clip, n, context, model, log=print, syllables=6, glos
     return out[:n]
 
 
+def _plus(user, note):
+    """The user turn with one more instruction (the turn is a text, or a list of text and picture blocks)."""
+    return user + note if isinstance(user, str) else list(user) + [{"type": "text", "text": note.strip()}]
+
+
 def _extract(resp, tool=None, key="clips"):
     tool = tool or TOOL
     for b in resp.content:
@@ -257,7 +375,7 @@ def _ask(client, model, user, log, system=None, tool=None, key="clips"):
         if isinstance(e, anthropic.BadRequestError) and "tool_choice" not in str(e):
             raise
         _NO_FORCED_TOOL.add(model)
-        messages = [{"role": "user", "content": user + f"\n\nSubmit your answer by calling the {tool['name']} tool."}]
+        messages = [{"role": "user", "content": _plus(user, f"\n\nSubmit your answer by calling the {tool['name']} tool.")}]
         resp = client.messages.create(**base, tool_choice={"type": "auto"}, messages=messages)
     data = _extract(resp, tool, key)
     if data is None:

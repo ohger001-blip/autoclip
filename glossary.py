@@ -90,9 +90,9 @@ def fix_clips(clips, g):
 
 
 def fix_products(products, g):
-    """The same fixes for the product list of a video (names, prices, notes), in place."""
+    """The same fixes for the product list of a video (names, prices, notes, post texts), in place."""
     for p in products or []:
-        for key in ("name", "price", "note"):
+        for key in ("name", "price", "note", "post", "post_text"):
             if p.get(key):
                 p[key] = fix(p[key], g)
 

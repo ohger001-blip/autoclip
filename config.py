@@ -175,3 +175,40 @@ def save_settings(updates):
                 time.sleep(0.05)
         shutil.copyfile(tmp, path)
         os.remove(tmp)
+
+
+# ---------------------------------------------------------------- style profiles
+PROFILES = os.path.join(APP_DIR, "profiles.json")  # the user's own file, like settings.json
+
+
+def load_profiles():
+    """Looks saved under a name: {name: {style key: value}}."""
+    try:
+        with open(PROFILES, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def _write_profiles(data):
+    tmp = PROFILES + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PROFILES)
+
+
+def save_profile(name, style):
+    """Keep a look (the style settings, keys as in STYLE_KEYS) under `name`; an existing one is replaced."""
+    with _save_lock:
+        data = load_profiles()
+        data[str(name)] = {k: style[k] for k in STYLE_KEYS if style.get(k) is not None}
+        _write_profiles(data)
+
+
+def delete_profile(name):
+    with _save_lock:
+        data = load_profiles()
+        if data.pop(str(name), None) is not None:
+            _write_profiles(data)
+

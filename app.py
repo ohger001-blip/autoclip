@@ -38,8 +38,10 @@ import watch  # noqa: E402
 import project  # noqa: E402
 import timeline  # noqa: E402
 import sfx as sfxlib  # noqa: E402
-from config import FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, save_settings  # noqa: E402
-from highlight import propose_hooks, select_clips  # noqa: E402
+import shots  # noqa: E402
+from config import (FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, delete_profile,  # noqa: E402
+                    load_profiles, save_profile, save_settings)
+from highlight import pick_shots, product_clips, propose_hooks, select_clips  # noqa: E402
 from pipeline import sig as _sig  # noqa: E402
 from render import preview_clip, render_clip, smart_split  # noqa: E402
 from sfx import ensure_sfx  # noqa: E402
@@ -148,6 +150,40 @@ def apply_label_template(name, prefix):
     return [gr.update(value=_ui_value(f"{prefix}_{k}", t[k])) if k in t else gr.update() for k in LABEL_KEYS]
 
 
+# ---------------------------------------------------------------- style profiles
+def profile_save(name, picked, *vals):
+    """Keep the look as it is set right now under a name of its own (a look to come back to later)."""
+    name = " ".join((name or "").split())[:40] or (picked or "")
+    if not name:
+        raise gr.Error("ตั้งชื่อโปรไฟล์ก่อน (หรือเลือกโปรไฟล์เดิมเพื่อบันทึกทับ)")
+    try:
+        save_profile(name, _style(*vals))
+    except Exception as e:
+        raise gr.Error(f"บันทึกโปรไฟล์ไม่ได้: {str(e)[:200]}")
+    gr.Info(f"บันทึกโปรไฟล์ “{name}” แล้ว")
+    return gr.update(choices=list(load_profiles()), value=name), ""
+
+
+def profile_apply(name):
+    """A saved profile -> every style control (in STYLE_KEYS order)."""
+    p = load_profiles().get(name or "")
+    if not p:
+        return [gr.update() for _ in STYLE_KEYS]
+    return [gr.update(value=_ui_value(k, p[k])) if p.get(k) is not None else gr.update() for k in STYLE_KEYS]
+
+
+def profile_delete(name, confirmed):
+    if not name or not confirmed:
+        return gr.update()
+    delete_profile(name)
+    gr.Info(f"ลบโปรไฟล์ “{name}” แล้ว")
+    return gr.update(choices=list(load_profiles()), value=None)
+
+
+def profile_list():
+    return gr.update(choices=list(load_profiles()))
+
+
 def _label_tab(p, name, pos_label, dur_label):
     """Controls of one label (hook / CTA) - the same set as the subtitle tab. Returns ({key: control}, template)."""
     def v(k):
@@ -221,6 +257,39 @@ def _idle(msg, n):
     return (msg,) + tuple(gr.update() for _ in range(n - 1))
 
 
+# ---------------------------------------------------------------- one clip at a time
+ALL_CLIPS = 0  # value of "every clip" in the filter above the table
+
+
+def filter_view(state):
+    """The clip filter above the table, brought up to date after anything that changed the clips."""
+    if not state:
+        return gr.update(choices=[("ทุกคลิป", ALL_CLIPS)], value=ALL_CLIPS)
+    choices = [(f"ทุกคลิป ({len(state['clips'])})", ALL_CLIPS)]
+    for c in state["clips"]:
+        choices.append((project.clip_label(c)[:60] + (f" · {str(c['product'])[:30]}" if c.get("product") else ""),
+                        c["uid"]))
+    return gr.update(choices=choices, value=state.get("only") or ALL_CLIPS)
+
+
+def set_filter(state, table, uid):
+    """Show one clip in the table (or all of them): long work is easier one clip at a time."""
+    if not state:
+        return state, gr.update(), None, _describe(None, None)
+    project.commit(state, state.get("rows"), table, strict=False)  # the table as it is shown now, before it changes
+    if uid:
+        state["only"] = uid
+    else:
+        state.pop("only", None)
+    return state, _table_value(state), None, _describe(state, None)
+
+
+def _follow(state, ci):
+    """With the table narrowed to one clip, a clip that was just made becomes the one shown."""
+    if state.get("only"):
+        state["only"] = state["clips"][ci]["uid"]
+
+
 # ---------------------------------------------------------------- ① analyze / open
 def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()):
     logs = []
@@ -271,6 +340,9 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""),
                                    sel.get("products"))
         progress(1.0, desc="เสร็จ")
+        if len(proj.get("products") or []) > 1:
+            log(f"พบสินค้า {len(proj['products'])} รายการ → ด้านบนของแท็บ ② เลือกได้ว่าจะซอยเป็นสินค้าละคลิปไหม "
+                "และกำลังทำรูปสินค้าพร้อมข้อความโพสต์ให้")
         log("เสร็จ → ตรวจ/แก้ซับในแท็บ ② แล้ว ③ ปรับสไตล์ และ ④ เรนเดอร์ (งานนี้ถูกบันทึกไว้ เปิดกลับมาทำต่อได้)")
         yield _loaded(proj, "\n".join(logs))
     except Exception as e:
@@ -283,33 +355,270 @@ def _mmss(t):
     return f"{int(t) // 60}:{int(t) % 60:02d}"
 
 
-def products_view(state):
-    """Tab ②: what is for sale in this video - name, price, where in the video, which clips sell it."""
+PROD_HEADERS = ["#", "สินค้า (แก้ได้)", "ราคาที่พูด (แก้ได้)", "จุดขาย (แก้ได้)", "ช่วงในวิดีโอ", "คลิปที่ได้"]
+POST_LABEL = "ข้อความโพสต์ของสินค้าที่เลือก (แก้ได้ · บันทึกเองเมื่อคลิกออกจากช่อง)"
+SPLIT_BATCH = 5  # products per request when Claude cuts one clip for each
+N_PD = 9         # how many outputs the product box has (PD_OUTS)
+
+
+def _cfg_now():
+    """The settings as saved right now (every style change is saved at once) - for work that gets no style inputs."""
+    return {**CFG, **load_settings()}
+
+
+def _product(state, pid):
+    return next((p for p in project.ensure_pids(state) if p["pid"] == pid), None) if state else None
+
+
+def _post_view(state, pid):
+    p = _product(state, pid)
+    if p is None:
+        return gr.update(value="", label=POST_LABEL)
+    n = state["products"].index(p) + 1
+    return gr.update(value=shots.post_text(p),
+                     label=f"ข้อความโพสต์ของ {n}. {p.get('name', '')[:40]} (แก้ได้ · บันทึกเองเมื่อคลิกออกจากช่อง)")
+
+
+def _shot_items(state):
+    """[(picture, caption, pid)] of the products that have a picture, in the order of the list."""
+    out = []
+    for n, p in enumerate(project.ensure_pids(state) if state else [], 1):
+        if shots.has_picture(state, p):
+            cap = f"{n}. {p.get('name', '')}" + (f" · {p['price']}" if p.get("price") else "")
+            if not p["shot"].get("visible", True):  # Claude saw the product in none of the frames
+                cap += " · ⚠ อาจไม่เห็นสินค้า"
+            out.append((shots.picture(state, p), cap, p["pid"]))
+    return out
+
+
+def products_view(state, pick=None):
+    """Everything in the product box of tab ② (order = PD_OUTS): what is for sale in this video - name, price,
+    where in the video, which clips sell it - the choice to cut one clip per product, pictures and post texts."""
     rows, rest = project.product_rows(state) if state else ([], [])
     if not rows:
-        return gr.update(visible=False), ""
+        return (gr.update(visible=False), "", [], gr.update(choices=[], value=[]), [], "", [],
+                gr.update(choices=[], value=None), gr.update(value="", label=POST_LABEL))
     esc = html.escape
-    body = ""
-    for r in rows:
-        clips = "".join(f"<span class='pd-clip'>{esc(project.clip_label(c))}</span>" for c in r["clips"])
-        when = f"{_mmss(r['s'])}–{_mmss(r['e'])}" if r["s"] is not None else "-"
-        note = f"<div class='pd-note'>{esc(r['note'])}</div>" if r["note"] else ""
-        price = f"<b>{esc(r['price'])}</b>" if r["price"] else "<span class='pd-none'>ไม่ได้พูดราคา</span>"
-        body += (f"<tr><td>{r['n']}</td><td><b>{esc(r['name'])}</b>{note}</td><td>{price}</td><td>{when}</td>"
-                 f"<td>{clips or '<span class=pd-none>ยังไม่มีคลิป</span>'}</td></tr>")
     priced = sum(1 for r in rows if r["price"])
-    empty = sum(1 for r in rows if not r["clips"])
+    empty = [r for r in rows if not r["clips"]]
     head = f"พบสินค้า <b>{len(rows)}</b> รายการ · พูดราคา {priced} รายการ"
     if empty:
-        head += (f" · <span class='pd-warn'>ยังไม่มีคลิป {empty} รายการ</span> "
-                 "(เพิ่ม \"จำนวนคลิป\" ในแท็บ ① แล้ววิเคราะห์ใหม่ ถ้าอยากได้ครบทุกสินค้า)")
+        head += (f" · <span class='pd-warn'>ยังไม่มีคลิป {len(empty)} รายการ</span> → ถ้าอยากได้คลิปของสินค้านั้น "
+                 "ติ๊กชื่อด้านล่างแล้วกด <b>ตัดเป็นสินค้าละคลิป</b>")
     if rest:
         head += " · คลิปที่ไม่ได้ผูกกับสินค้า: " + ", ".join(esc(project.clip_label(c)) for c in rest)
-    table = ("<table class='pd-table'><thead><tr><th>#</th><th>สินค้า</th><th>ราคาที่พูด</th>"
-             f"<th>ช่วงในวิดีโอ</th><th>คลิปที่ได้</th></tr></thead><tbody>{body}</tbody></table>")
-    foot = "<div class='pd-foot'>Claude สรุปจากบทพูด ตรวจชื่อและราคากับของจริงก่อนโพสต์</div>"
-    return (gr.update(visible=True, label=f"🛍️ สินค้าในวิดีโอนี้ ({len(rows)} รายการ)"),
-            f"<div class='pd-head'>{head}</div>{table}{foot}")
+    head = (f"<div class='pd-head'>{head}</div><div class='pd-foot'>Claude สรุปจากบทพูด ตรวจชื่อและราคากับของจริง "
+            "ผิดตรงไหนแก้ในตารางได้เลย รูปและข้อความโพสต์จะเปลี่ยนตาม · ลบชื่อให้ว่าง = เอาสินค้านั้นออกจากรายการ</div>")
+    data = [[str(r["n"]), r["name"], r["price"], r["note"],
+             f"{_mmss(r['s'])}–{_mmss(r['e'])}" if r["s"] is not None else "-",
+             ", ".join(project.clip_label(c) for c in r["clips"]) or "ยังไม่มีคลิป"] for r in rows]
+    choices = [(f"{r['n']}. {r['name']}"[:60], r["pid"]) for r in rows]
+    pids = [r["pid"] for r in rows]
+    items = _shot_items(state)
+    if pick not in pids:
+        pick = items[0][2] if items else pids[0]
+    return (gr.update(visible=True, label=f"🛍️ สินค้าในวิดีโอนี้ ({len(rows)} รายการ)"), head, data,
+            gr.update(choices=choices, value=[r["pid"] for r in empty]),
+            [(path, cap) for path, cap, _ in items], shots.all_post(state), shots.files(state),
+            gr.update(choices=choices, value=pick), _post_view(state, pick))
+
+
+def split_products(state, table, picks, min_s, max_s, syl, progress=gr.Progress()):
+    """One clip for each ticked product: Claude cuts them out of the transcript and they join the work."""
+    if not state:
+        raise gr.Error(NO_PROJECT)
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise gr.Error("ไม่พบ ANTHROPIC_API_KEY ในไฟล์ .env")
+    project.commit(state, state.get("rows"), table, strict=False)
+    picks = set(picks or [])
+    todo = [p for p in project.ensure_pids(state) if p["pid"] in picks]
+    if not todo:
+        raise gr.Error("ติ๊กสินค้าที่อยากได้คลิปก่อน")
+    if min_s > max_s:
+        min_s, max_s = max_s, min_s
+    g = glossary.load()
+    added = []
+    for i in range(0, len(todo), SPLIT_BATCH):
+        part = todo[i:i + SPLIT_BATCH]
+        progress(i / len(todo), desc=f"Claude กำลังตัดคลิปของสินค้า {i + 1}–{i + len(part)} จาก {len(todo)} "
+                                     "(ชุดละประมาณ 30–90 วินาที)")
+        try:
+            clips = product_clips(state["phrases"], part, int(min_s), int(max_s), state.get("context", ""),
+                                  CFG["claude_model"], lambda m: None, int(syl), glossary.claude_note(g))
+        except Exception as e:
+            if not added:
+                raise gr.Error(f"ตัดคลิปไม่สำเร็จ: {str(e)[:300]}")
+            gr.Warning(f"ตัดได้บางส่วน แล้วติดปัญหา: {str(e)[:200]}")
+            break
+        glossary.fix_clips(clips, g)
+        added += [project.add_clip(state, c) for c in clips]
+    if not added:
+        raise gr.Error("Claude ไม่ได้ส่งคลิปกลับมา ลองกดอีกครั้ง")
+    state.pop("only", None)
+    gr.Info(f"เพิ่ม {len(added)} คลิป: " + ", ".join(project.clip_label(c) for c in added)[:300])
+    return _end_edit(state, None)
+
+
+def products_edit(state, df, ticks, pick):
+    """Names, prices and selling points typed into the product table: saved, and the pictures and texts follow.
+    Outputs: state, summary, product table, ticks, gallery, post of all, files, selected product, its post."""
+    same = tuple(gr.update() for _ in range(8))
+    if not state:
+        return (state, *same)
+    ps = project.ensure_pids(state)
+    vals = df.values.tolist() if df is not None else []
+    if len(vals) != len(ps):  # rows were added or removed by hand: show the real list again
+        v = products_view(state, pick)
+        return (state, v[1], v[2], gr.update(), v[4], v[5], v[6], v[7], v[8])
+    keep, redraw, check = [], [], []
+    for p, r in zip(ps, vals):
+        name, price, note = (("" if x is None else str(x)).strip() for x in (list(r) + [""] * 4)[1:4])
+        if not name:  # an emptied name takes the product off the list
+            shots.remove_files(state, p)
+            continue
+        old_name, old_price = p.get("name", ""), p.get("price", "")
+        if (name, price, note) != (old_name, old_price, p.get("note", "")):
+            if name != old_name:
+                for c in state["clips"]:
+                    if project._same_name(c.get("product"), old_name):
+                        c["product"] = name
+                shots.replace_in_posts(p, old_name, name)
+            if price != old_price:
+                if old_price:
+                    shots.replace_in_posts(p, old_price, price)
+                else:  # a price the video did not say: the post gets it as a line of its own
+                    for key in ("post", "post_text"):
+                        if p.get(key) and price not in p[key]:
+                            p[key] = p[key].rstrip() + f"\nราคา {price}"
+            p.update(name=name, price=price, note=note)
+            redraw.append(p)
+            text = shots.post_text(p)  # a price worded differently in the post could not be changed with it
+            if price != old_price and ((price and price not in text) or (not price and old_price in text)):
+                check.append(name)
+        keep.append(p)
+    if len(keep) == len(ps) and not redraw:
+        return (state, *same)
+    removed = len(keep) != len(ps)
+    state["products"] = keep
+    cfg = _cfg_now()
+    for p in redraw:
+        if p.get("shot"):
+            shots.draw(state, p, cfg)
+    shots.write_texts(state)
+    project.save(state)
+    if check:
+        gr.Warning("ราคาในข้อความโพสต์ไม่ได้เปลี่ยนตามเอง ตรวจและแก้ข้อความโพสต์ของ: " + ", ".join(check)[:200])
+    v = products_view(state, pick)
+    valid = {p["pid"] for p in keep}
+    ticks = gr.update(choices=v[3]["choices"], value=[t for t in (ticks or []) if t in valid])
+    return (state, v[1], v[2] if removed else gr.update(), ticks, v[4], v[5], v[6], v[7], v[8])
+
+
+def _redraw_products(state, word):
+    """After a word was replaced everywhere: the product pictures that carry it are drawn again."""
+    ps = [p for p in (state.get("products") or []) if word in f"{p.get('name', '')} {p.get('price', '')}"]
+    if not ps:
+        return
+    project.ensure_pids(state)
+    cfg = _cfg_now()
+    for p in ps:
+        if p.get("shot"):
+            shots.draw(state, p, cfg)
+    shots.write_texts(state)
+
+
+def make_shots(state, pick, only_missing=False, progress=gr.Progress()):
+    """Pictures of the products - for each the frame of the video that shows it best, with name and price on it -
+    and the texts to post with them. Outputs: state + PD_OUTS."""
+    if not state:
+        raise gr.Error(NO_PROJECT)
+    ps = project.ensure_pids(state)
+    if not ps:
+        raise gr.Error("งานนี้ไม่มีรายการสินค้า (มีในงานที่วิเคราะห์ด้วยเวอร์ชัน 1.19 ขึ้นไป)")
+    if not os.path.isfile(state.get("src") or ""):
+        raise gr.Error("ไม่พบไฟล์วิดีโอต้นฉบับของงานนี้ จึงทำรูปสินค้าไม่ได้")
+    todo = [p for p in ps if not (only_missing and shots.has_picture(state, p))]
+    ask = None
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        def ask(groups):
+            return pick_shots(groups, CFG["claude_model"], lambda m: None)
+    notes = []
+    n = shots.choose(state, _cfg_now(), todo, notes.append, lambda f, d="": progress(f, desc=d), ask)
+    shots.write_texts(state)
+    project.save(state)
+    for m in notes[:3]:
+        gr.Warning(m)
+    if todo and not n:
+        raise gr.Error("ทำรูปสินค้าไม่สำเร็จ")
+    unsure = [p.get("name", "") for p in todo if p.get("shot") and not p["shot"].get("visible", True)]
+    gr.Info(f"ทำรูปสินค้า {n} รูป พร้อมข้อความโพสต์แล้ว"
+            + (f" · Claude ไม่แน่ใจว่าเห็นสินค้าชัดใน: {', '.join(unsure)[:160]}" if unsure else ""))
+    return (state, *products_view(state, pick))
+
+
+def auto_shots(state, pick, progress=gr.Progress()):
+    """Right after an analysis that found several products, their pictures and post texts are made unasked."""
+    same = (state, *[gr.update() for _ in range(N_PD)])
+    ps = (state or {}).get("products") or []
+    if (len(ps) < 2 or time.time() - float(state.get("created") or 0) > 900 or any(p.get("shot") for p in ps)
+            or not os.path.isfile(state.get("src") or "")):
+        return same
+    try:
+        return make_shots(state, pick, True, progress)
+    except gr.Error as e:
+        gr.Warning(f"ยังทำรูปสินค้าไม่ได้: {getattr(e, 'message', e)}")
+        return same
+
+
+def shot_pick(state, evt: gr.SelectData):
+    """Clicking a product picture selects that product."""
+    items = _shot_items(state)
+    i = evt.index if isinstance(evt.index, int) else (evt.index or [0])[0]
+    return items[i][2] if 0 <= i < len(items) else gr.update()
+
+
+def show_post(state, pid):
+    return _post_view(state, pid)
+
+
+def save_post(state, pid, text):
+    """The post text of a product as the user rewrote it (an emptied box brings the made-up text back)."""
+    p = _product(state, pid)
+    text = (text or "").strip()
+    if p is None or text == shots.post_text(p):
+        return state, gr.update()
+    if text:
+        p["post_text"] = text
+    else:
+        p.pop("post_text", None)
+    shots.write_texts(state)
+    project.save(state)
+    return state, shots.files(state)
+
+
+def shot_from_video(state, pid, t):
+    """The picture of the selected product becomes the frame the source video is standing on."""
+    p = _product(state, pid)
+    if p is None:
+        raise gr.Error("เลือกสินค้าในช่อง “สินค้าที่เลือก” ก่อน")
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        t = -1.0
+    if t < 0:
+        raise gr.Error("อ่านตำแหน่งของวิดีโอต้นฉบับไม่ได้ เลื่อนวิดีโอทางซ้ายไปจุดที่เห็นสินค้าชัด แล้วกดอีกครั้ง")
+    old = p.get("shot")
+    p["shot"] = {"t": round(t, 2), "by": "user", "visible": True}
+    if not shots.draw(state, p, _cfg_now(), fresh=True):
+        if old:
+            p["shot"] = old
+        else:
+            p.pop("shot", None)
+        raise gr.Error("ดึงภาพจากวิดีโอไม่สำเร็จ")
+    shots.write_texts(state)
+    project.save(state)
+    gr.Info(f"เปลี่ยนรูปของ “{p.get('name', '')}” เป็นภาพที่ {_mmss(t)} แล้ว")
+    return (state, *products_view(state, pid))
 
 
 def open_project(folder):
@@ -400,7 +709,8 @@ def timeline_view(state, table, sel_row, sent):
     except Exception:
         pass
     rows = state.get("rows") or project.table(state)[1]
-    ci, kind, pi = rows[sel_row] if sel_row is not None and 0 <= sel_row < len(rows) else (0, None, None)
+    ci, kind, pi = (rows[sel_row] if sel_row is not None and 0 <= sel_row < len(rows)
+                    else (project.only_index(state) or 0, None, None))
     try:
         data = timeline.view(state, min(ci, len(state["clips"]) - 1), CFG, pi if kind == "sub" else None,
                              with_wave=sent != state["name"])
@@ -485,6 +795,7 @@ def op_insert(state, table, sel_row, phrase_id, syl):
 def op_dup_clip(state, table, sel_row):
     ci, kind, pi = _begin_edit(state, table, sel_row)
     new_ci = project.duplicate_clip(state, ci)
+    _follow(state, new_ci)
     gr.Info(f"สร้างสำเนาเป็นคลิป {project.clip_label(state['clips'][new_ci])}")
     return _end_edit(state, project._row_of(state, new_ci, "hook"))
 
@@ -517,6 +828,7 @@ def op_hooks(state, table, sel_row, n, syl, progress=gr.Progress()):
         raise gr.Error("Claude ไม่ได้เสนอฮุกที่ต่างจากเดิม ลองกดอีกครั้ง")
     new = project.add_hook_variants(state, ci, variants)
     glossary.fix_clips([state["clips"][i] for i in new], g)
+    _follow(state, new[0])
     gr.Info(f"เพิ่ม {len(new)} เวอร์ชัน: " + ", ".join(project.clip_label(state["clips"][i]) for i in new))
     return _end_edit(state, project._row_of(state, new[0], "hook"))
 
@@ -646,6 +958,7 @@ def replace_all(state, table, old, new, remember):
     n = glossary.count(state["clips"], old)
     glossary.fix_clips(state["clips"], {"replace": [[old, new]]})
     glossary.fix_products(state.get("products"), {"replace": [[old, new]]})
+    _redraw_products(state, new)
     project.save(state)
     msg = f"แทน <b>{old}</b> → <b>{new}</b> แล้ว {n} จุด" if n else f"ไม่พบคำว่า <b>{old}</b> ในงานนี้"
     return state, _table_value(state), msg + note + "<br>" + UNSURE_KEY, terms, pairs
@@ -690,10 +1003,11 @@ def preview(state, video, table, *style_vals, with_media=False):
     if state:
         try:
             clips = project.clips_from_table(state, state.get("rows"), table, strict=False)
-            ph = clips[0]["phrases"][0]
-            sample = {"text": ph["text"], "keywords": clips[0].get("keywords", []),
-                      "hook_text": clips[0].get("hook_text", ""),
-                      "cta_text": (clips[0].get("cta_text") or "กดตะกร้าเลย")}
+            c0 = clips[project.only_index(state) or 0]  # the clip the table shows, else the first
+            ph = c0["phrases"][0]
+            sample = {"text": ph["text"], "keywords": c0.get("keywords", []),
+                      "hook_text": c0.get("hook_text", ""),
+                      "cta_text": (c0.get("cta_text") or "กดตะกร้าเลย")}
             at = project.phrase_range(ph, project.by_id(state))[0] + 0.3
         except Exception:
             pass
@@ -1064,17 +1378,10 @@ CSS = """
 ::highlight(ac-unsure) { background-color: rgba(239, 68, 68, .55); color: #fff; }
 .ac-unsure-key { background: rgba(239, 68, 68, .55); color: #fff; padding: 0 5px; border-radius: 4px; }
 #fix-row { align-items: end; }
-.pd-head { margin: 2px 0 8px; }
-.pd-table { width: 100%; border-collapse: collapse; }
-.pd-table th, .pd-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border-color-primary);
-  vertical-align: top; }
-.pd-table td:nth-child(1), .pd-table td:nth-child(4) { white-space: nowrap; }
-.pd-table td:nth-child(3) { white-space: nowrap; font-size: 1.05em; }
-.pd-note, .pd-foot { opacity: .7; font-size: .9em; }
-.pd-none { opacity: .55; }
+.pd-head { margin: 2px 0 4px; }
+.pd-foot { opacity: .7; font-size: .9em; margin-bottom: 4px; }
 .pd-warn { color: #e8590c; font-weight: 600; }
-.pd-clip { display: inline-block; margin: 0 6px 4px 0; padding: 1px 8px; border-radius: 10px;
-  background: var(--background-fill-secondary); border: 1px solid var(--border-color-primary); font-size: .9em; }
+#profile-row { align-items: end; }
 /* style tab: the sub-pages (ซับ / ป้ายฮุก / ...) as large buttons, the one that is open in orange */
 #style-tabs button[role="tab"] { font-size: 16px; font-weight: 600; padding: 10px 18px; margin: 0 8px 8px 0;
   border-radius: 10px; border: 1px solid var(--border-color-primary, #d1d5db); height: auto;
@@ -1106,8 +1413,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     video = gr.File(label="ไฟล์รีวิว (mp4/mov)", file_types=["video"])
                     context = gr.Textbox(label="ข้อมูลสินค้า (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)", lines=2,
                                          placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee")
-                    n_clips = gr.Slider(1, 12, value=4, step=1, label="จำนวนคลิป",
-                                        info="ถ่ายหลายสินค้าในคลิปเดียว: ตั้งเท่าจำนวนสินค้า จะได้สินค้าละคลิป")
+                    n_clips = gr.Slider(1, 12, value=1, step=1, label="จำนวนคลิป",
+                                        info="ถ่ายหลายสินค้าในคลิปเดียว: ปล่อยไว้ที่ 1 ได้ ถ้าระบบพบหลายสินค้า "
+                                             "จะให้เลือกในแท็บ ② ว่าจะซอยเป็นสินค้าละคลิปไหม")
                     with gr.Row():
                         min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
                         max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
@@ -1133,6 +1441,30 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
         with gr.Tab("② แก้ซับ", id="edit") as edit_tab:
             with gr.Accordion("🛍️ สินค้าในวิดีโอนี้", open=True, visible=False) as prod_acc:
                 prod_html = gr.HTML()
+                prod_table = gr.Dataframe(headers=PROD_HEADERS, datatype=["str"] * len(PROD_HEADERS), interactive=True,
+                                          wrap=True, static_columns=[0, 4, 5], elem_id="prod-table", show_label=False,
+                                          column_widths=["5%", "24%", "15%", "26%", "11%", "19%"], max_height=300)
+                with gr.Row(equal_height=True):
+                    split_pick = gr.CheckboxGroup([], value=[], scale=5, show_select_all=True,
+                                                  label="ซอยเป็นสินค้าละคลิป: ติ๊กสินค้าที่อยากได้คลิป "
+                                                        "(ความยาวคลิปใช้ค่าที่ตั้งไว้ในแท็บ ①)")
+                    split_btn = gr.Button("✂️ ตัดเป็นสินค้าละคลิป", variant="primary", scale=1, min_width=190)
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=3):
+                        prod_gal = gr.Gallery(label="รูปสินค้าพร้อมราคา (คลิกรูปเพื่อเลือกสินค้า)", columns=5,
+                                              height=330, object_fit="contain", interactive=False,
+                                              elem_id="prod-gal")
+                        with gr.Row(equal_height=True, elem_classes="toolbar"):
+                            prod_dd = gr.Dropdown([], value=None, label="สินค้าที่เลือก", scale=3)
+                            frame_btn = gr.Button("ใช้ภาพที่วิดีโอต้นฉบับหยุดอยู่ เป็นรูปของสินค้านี้", scale=4)
+                            shots_btn = gr.Button("📸 ทำรูปสินค้าทุกชิ้น (ทำใหม่ทั้งหมด)", scale=4)
+                    with gr.Column(scale=2):
+                        all_post = gr.Textbox(label="โพสต์รวมทุกสินค้า (ทำจากตารางด้านบน)", lines=7, max_lines=12,
+                                              interactive=False, buttons=["copy"])
+                        prod_post = gr.Textbox(label=POST_LABEL, lines=5, max_lines=10, interactive=True,
+                                               buttons=["copy"])
+                        prod_files = gr.Files(label="ดาวน์โหลด (รูป .jpg + ข้อความ .txt)", height=120)
+                shot_t = gr.Number(value=-1, visible=False)
             with gr.Row(equal_height=False):
                 with gr.Column(scale=2, elem_id="src-col", min_width=260):
                     src_video = gr.Video(label="คลิปต้นฉบับ", elem_id="src-video", interactive=False, height=430,
@@ -1149,7 +1481,10 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                                                min_width=170)
                         fix_btn = gr.Button("แทนทั้งหมด", variant="primary", size="sm", scale=2, min_width=110)
                     fix_msg = gr.HTML(UNSURE_KEY)
-                    edit_info = gr.Markdown(_describe(None, None))
+                    with gr.Row(equal_height=True):
+                        clip_dd = gr.Dropdown([("ทุกคลิป", ALL_CLIPS)], value=ALL_CLIPS, scale=2, min_width=260,
+                                              label="ตารางแสดง (เลือกคลิปเดียวเพื่อแก้ทีละคลิป)")
+                        edit_info = gr.Markdown(_describe(None, None))
                     with gr.Row(elem_classes="toolbar"):
                         up_btn = gr.Button("⬆ เลื่อนท่อนขึ้น", size="sm")
                         down_btn = gr.Button("⬇ เลื่อนท่อนลง", size="sm")
@@ -1218,6 +1553,13 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
         with gr.Tab("③ สไตล์ซับ", id="style"):
             with gr.Row(equal_height=False):
                 with gr.Column(scale=3, elem_classes="compact"):
+                  with gr.Row(equal_height=True, elem_id="profile-row"):
+                      profile_dd = gr.Dropdown(list(load_profiles()), value=None, scale=4,
+                                               label="โปรไฟล์สไตล์ที่บันทึกไว้")
+                      profile_name = gr.Textbox(label="ชื่อโปรไฟล์ใหม่", scale=4, lines=1, max_lines=1,
+                                                placeholder="เว้นว่าง = บันทึกทับโปรไฟล์ที่เลือก")
+                      profile_save_btn = gr.Button("💾 บันทึกสไตล์ตอนนี้", variant="primary", scale=2, min_width=150)
+                      profile_del_btn = gr.Button("ลบ", variant="stop", scale=1, min_width=60)
                   gr.Markdown("ปรับแล้วบันทึกให้เองทันที · งานที่ส่งมาจากมือถือ (แท็บ ⑥) ก็เรนเดอร์ด้วยสไตล์ชุดนี้ · "
                               "ตอนลากตำแหน่งหรือขนาด กรอบเส้นประบนตัวอย่างจะขยับตามทันที",
                               elem_id="style-note")
@@ -1350,12 +1692,15 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     mk_sync = dict(fn=marks_view, inputs=[state, table], outputs=mk_data, show_progress="hidden")
     mk_push = dict(fn=None, inputs=[mk_data], outputs=None,
                    js="(d) => { try { window.acMarks = JSON.parse(d || '{}'); } catch (e) { window.acMarks = {}; } }")
-    pd_sync = dict(fn=products_view, inputs=state, outputs=[prod_acc, prod_html], show_progress="hidden")
+    PD_OUTS = [prod_acc, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post]
+    pd_sync = dict(fn=products_view, inputs=[state, prod_dd], outputs=PD_OUTS, show_progress="hidden")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
-                      show_progress_on=logbox).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push)
+                      show_progress_on=logbox).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push).then(
+        auto_shots, [state, prod_dd], [state, *PD_OUTS], show_progress_on=prod_gal)
     open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push)
     del_btn.click(delete_project_ui, [proj_dd, del_ok, state], [proj_dd, state, table, logbox],
-                  js="(d, c, s) => [d, !!d && confirm('ลบงานนี้ถาวร รวมวิดีโอและคลิปที่เรนเดอร์ไว้ในงานนี้?'), s]")
+                  js="(d, c, s) => [d, !!d && confirm('ลบงานนี้ถาวร รวมวิดีโอและคลิปที่เรนเดอร์ไว้ในงานนี้?'), s]"
+                  ).then(**pd_sync)
     demo.load(refresh_projects, None, proj_dd)
     proj_dd.focus(refresh_projects, None, proj_dd, show_progress="hidden")  # picks up work sent in from a phone
     inbox_list = dict(fn=lambda: gr.update(choices=phone.inbox()), inputs=None, outputs=inbox_dd,
@@ -1379,6 +1724,22 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     fix_btn.click(**FIX_IO).then(**pd_sync).then(**pv)
     fix_new.submit(**FIX_IO).then(**pd_sync).then(**pv)
     edit_tab.select(**pd_sync)
+    # one clip at a time; the filter's list follows whatever changes the clips
+    clip_dd.input(set_filter, [state, table, clip_dd], [state, table, sel_row, edit_info], show_progress="hidden")
+    table.change(filter_view, state, clip_dd, show_progress="hidden")
+    # the product box
+    split_btn.click(split_products, [state, table, split_pick, min_s, max_s, syl],
+                    [state, table, sel_row, edit_info], show_progress_on=prod_html).then(**pd_sync)
+    prod_table.input(products_edit, [state, prod_table, split_pick, prod_dd],
+                     [state, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post],
+                     show_progress="hidden")
+    shots_btn.click(make_shots, [state, prod_dd], [state, *PD_OUTS], show_progress_on=prod_gal)
+    prod_gal.select(shot_pick, state, prod_dd, show_progress="hidden").then(
+        show_post, [state, prod_dd], prod_post, show_progress="hidden")
+    prod_dd.input(show_post, [state, prod_dd], prod_post, show_progress="hidden")
+    prod_post.blur(save_post, [state, prod_dd, prod_post], [state, prod_files], show_progress="hidden")
+    frame_btn.click(shot_from_video, [state, prod_dd, shot_t], [state, *PD_OUTS], show_progress_on=prod_gal,
+                    js="(s, p, t) => [s, p, (document.querySelector('#src-video video') || {currentTime: -1}).currentTime]")
     edit_tab.select(**tl_sync).then(**tl_push)
     tl_go.click(timeline_op, [state, table, sel_row, tl_cmd, syl], [state, table, sel_row, edit_info],
                 js="(s, t, r, c, y) => [s, t, r, window.acTL ? window.acTL.takeCmd() : '[]', y]",
@@ -1386,13 +1747,13 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     up_btn.click(lambda s, t, r: op_move(s, t, r, -1), **EDIT_IO)
     down_btn.click(lambda s, t, r: op_move(s, t, r, 1), **EDIT_IO)
     delrow_btn.click(op_delete, **EDIT_IO)
-    dup_btn.click(op_dup_clip, **EDIT_IO)
+    dup_btn.click(op_dup_clip, **EDIT_IO).then(**pd_sync)
     delclip_btn.click(op_del_clip, [state, table, sel_row, del_ok], [state, table, sel_row, edit_info],
-                      js="(s, t, r, c) => [s, t, r, confirm('ลบคลิปนี้ออกจากงาน?')]")
+                      js="(s, t, r, c) => [s, t, r, confirm('ลบคลิปนี้ออกจากงาน?')]").then(**pd_sync)
     insert_btn.click(op_insert, [state, table, sel_row, phrase_dd, syl], [state, table, sel_row, edit_info])
     resplit_btn.click(resplit, [state, table, syl], [state, table]).then(**pv)
     hook_btn.click(op_hooks, [state, table, sel_row, hook_n, syl], [state, table, sel_row, edit_info],
-                   show_progress_on=edit_info)
+                   show_progress_on=edit_info).then(**pd_sync)
     media_up.upload(media_upload, [state, table, media_up], [state, media_gal, media_dd, media_up])
     media_gal.select(media_pick, state, media_dd, show_progress="hidden")
     media_set_btn.click(media_assign, [state, table, sel_row, media_dd], [state, table, sel_row, edit_info])
@@ -1406,6 +1767,12 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     # ---- ③ style
     keep = dict(fn=save_style, inputs=style_inputs, outputs=None, show_progress="hidden")  # saved as soon as set
     template.input(apply_template, template, style_inputs).then(**pv).then(**keep)
+    # profiles: the whole look under a name; picking one fills every control, then it is the look in use
+    profile_dd.input(profile_apply, profile_dd, style_inputs).then(**pv).then(**keep)
+    profile_save_btn.click(profile_save, [profile_name, profile_dd, *style_inputs], [profile_dd, profile_name])
+    profile_del_btn.click(profile_delete, [profile_dd, del_ok], profile_dd,
+                          js="(n, c) => [n, !!n && confirm('ลบโปรไฟล์ \"' + n + '\" ?')]")
+    profile_dd.focus(profile_list, None, profile_dd, show_progress="hidden")
     for _p, _c, _t in (("hook", hook_c, hook_tmpl), ("cta", cta_c, cta_tmpl)):
         _t.input((lambda p: (lambda name: apply_label_template(name, p)))(_p), _t,
                  [_c[_k] for _k in LABEL_KEYS]).then(**pv).then(**keep)

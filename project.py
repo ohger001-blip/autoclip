@@ -79,6 +79,7 @@ def new_project(src, context, phrases, clips, product="", products=None):
     proj["src"] = _adopt_source(src, folder)
     for c in clips:
         add_clip(proj, c)
+    ensure_pids(proj)
     save(proj)
     return proj
 
@@ -96,7 +97,7 @@ def add_clip(proj, clip, after=None):
 
 
 def save(proj):
-    data = {k: v for k, v in proj.items() if k not in ("dir", "rows", "undo")}
+    data = {k: v for k, v in proj.items() if k not in ("dir", "rows", "undo", "only")}
     src = proj.get("src") or ""
     if src and os.path.dirname(os.path.abspath(src)) == os.path.abspath(proj["dir"]):
         data["src"] = os.path.basename(src)  # relative, so the outputs folder can be moved
@@ -117,6 +118,8 @@ def load(folder):
         proj["src"] = os.path.join(folder, src)
     proj.setdefault("media", [])
     proj.setdefault("posts", {})
+    proj.setdefault("products", [])
+    ensure_pids(proj)
     proj.setdefault("next_uid", max([c.get("uid", 0) for c in proj.get("clips", [])] + [0]) + 1)
     return proj
 
@@ -170,6 +173,29 @@ def clip_label(clip):
     return f"{clip.get('uid', '?')}. {clip.get('title', '')}"
 
 
+def ensure_pids(proj):
+    """The products of the work, each with a number of its own (pid). The number stays when other products are
+    taken off the list, so pictures and texts are named by it."""
+    ps = proj.get("products") or []
+    nxt = max([int(p.get("pid") or 0) for p in ps] + [0]) + 1
+    for p in ps:
+        if not p.get("pid"):
+            p["pid"] = nxt
+            nxt += 1
+    return ps
+
+
+def only_index(proj):
+    """Index of the clip the table is narrowed to (proj["only"] holds its uid); None when every clip shows."""
+    uid = proj.get("only")
+    if uid:
+        for i, c in enumerate(proj["clips"]):
+            if c.get("uid") == uid:
+                return i
+        proj.pop("only", None)  # that clip is gone
+    return None
+
+
 def _same_name(a, b):
     a, b = ("".join(str(x or "").lower().split()) for x in (a, b))
     return bool(a) and a == b
@@ -181,10 +207,10 @@ def product_rows(proj):
     belong to no product. A clip goes to the product it names, else to the one most of its phrases lie in."""
     ids = by_id(proj)
     rows = []
-    for n, p in enumerate(proj.get("products") or [], 1):
+    for n, p in enumerate(ensure_pids(proj), 1):
         a, b = ids.get(p.get("first_id")), ids.get(p.get("last_id"))
-        rows.append({"n": n, "name": p.get("name", ""), "price": p.get("price", ""), "note": p.get("note", ""),
-                     "s": a["s"] if a else None, "e": b["e"] if b else None, "clips": []})
+        rows.append({"n": n, "pid": p["pid"], "name": p.get("name", ""), "price": p.get("price", ""),
+                     "note": p.get("note", ""), "s": a["s"] if a else None, "e": b["e"] if b else None, "clips": []})
     rest = []
     for c in proj.get("clips", []):
         hit = next((r for r in rows if _same_name(r["name"], c.get("product"))), None)
@@ -204,10 +230,14 @@ def product_rows(proj):
 
 
 def table(proj):
-    """Flatten clips into editable rows; `rows[i]` = (clip index, kind, phrase index) of table row i."""
+    """Flatten clips into editable rows; `rows[i]` = (clip index, kind, phrase index) of table row i.
+    With proj["only"] set (a clip's uid) only that clip's rows are made - long work is edited one clip at a time."""
     ids = by_id(proj)
     data, rows = [], []
+    only = only_index(proj)
     for ci, c in enumerate(proj["clips"]):
+        if only is not None and ci != only:
+            continue
         label = clip_label(c)
         data.append([label, "ฮุก (ป้ายบน)", "", c.get("hook_text", ""), ""])
         rows.append((ci, "hook", None))

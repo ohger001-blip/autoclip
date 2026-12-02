@@ -9,3 +9,4 @@ sfx/*
 glossary.json
 accounts.json
 *.tmp
+profiles.json
