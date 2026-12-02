@@ -45,8 +45,26 @@ def fix(text, g):
     if not text:
         return text
     for a, b in sorted(g.get("replace", []), key=lambda p: -len(p[0])):
-        text = text.replace(a, b)
+        text = _swap(text, a, b)
     return text
+
+
+def _thai(ch):
+    return "฀" <= ch <= "๿"
+
+
+def _swap(text, a, b):
+    """text.replace(a, b), with a space put between Thai letters and an English word or number that comes in."""
+    out, pos = [], 0
+    while True:
+        i = text.find(a, pos)
+        if i < 0:
+            return "".join(out) + text[pos:]
+        before, after = text[i - 1:i], text[i + len(a):i + len(a) + 1]
+        left = " " if _thai(before) and b[0].isascii() and b[0].isalnum() else ""
+        right = " " if _thai(after) and b[-1].isascii() and b[-1].isalnum() else ""
+        out.append(text[pos:i] + left + b + right)
+        pos = i + len(a)
 
 
 def fix_clips(clips, g):
@@ -68,6 +86,16 @@ def fix_clips(clips, g):
         c["keywords"] = [f(k) for k in c.get("keywords", [])]
         for ph in c.get("phrases", []):
             ph["text"] = f(ph.get("text", ""))
+    return n
+
+
+def count(clips, word):
+    """How many times `word` stands in the texts that fix_clips changes."""
+    n = 0
+    for c in clips:
+        texts = [c.get(k) or "" for k in ("hook_text", "cta_text", "caption", "title", "post_title")]
+        texts += c.get("keywords", []) + [ph.get("text", "") for ph in c.get("phrases", [])]
+        n += sum(t.count(word) for t in texts)
     return n
 
 

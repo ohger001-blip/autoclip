@@ -42,7 +42,7 @@ from highlight import propose_hooks, select_clips  # noqa: E402
 from pipeline import sig as _sig  # noqa: E402
 from render import preview_clip, render_clip, smart_split  # noqa: E402
 from sfx import ensure_sfx  # noqa: E402
-from transcribe import build_phrases, transcribe  # noqa: E402
+from transcribe import build_phrases, transcribe, unsure_in  # noqa: E402
 
 NCOL = 5  # table columns: clip, kind, time, text, insert number
 HEADERS = project.HEADERS[:NCOL]
@@ -165,13 +165,13 @@ def _label_tab(p, name, pos_label, dur_label):
         c["box_color"] = gr.ColorPicker(value=v("box_color"), label="ขอบ/กล่อง/แสง/เงา")
         c["highlight_color"] = gr.ColorPicker(value=v("highlight_color"), label="คีย์เวิร์ด")
     with gr.Row():
-        c["size"] = gr.Slider(30, 160, value=v("size"), step=2, label="ขนาดฟอนต์")
+        c["size"] = gr.Slider(30, 160, value=v("size"), step=2, label="ขนาดฟอนต์", elem_id=f"size-{p}")
         c["outline_width"] = gr.Slider(0, 16, value=v("outline_width"), step=1, label="ความหนาขอบ / ขอบกล่อง")
     with gr.Row():
         c["opacity"] = gr.Slider(0, 100, value=v("opacity"), step=5, label="ความทึบกล่อง/เงา (%)")
         c["keyword_fx"] = gr.Dropdown(list(KW_LABELS), value=v("keyword_fx"), label="ไฮไลท์คีย์เวิร์ด")
     with gr.Row():
-        c["pos_pct"] = gr.Slider(2, 95, value=v("pos_pct"), step=1, label=pos_label)
+        c["pos_pct"] = gr.Slider(2, 95, value=v("pos_pct"), step=1, label=pos_label, elem_id=f"pos-{p}")
         c["duration"] = gr.Slider(1, 8, value=v("duration"), step=0.5, label=dur_label)
     gr.Markdown("ข้อความของป้ายแก้ได้ในแท็บ ② · ใส่ `|` เพื่อขึ้นบรรทัดใหม่ · คำที่อยู่ในแถวคีย์เวิร์ดจะถูกไฮไลท์")
     return c, tmpl
@@ -588,6 +588,57 @@ def gloss_apply(state, table, terms, pairs):
     return state, _table_value(state), f"บันทึกแล้ว และแก้คำในงานนี้ {n} จุด"
 
 
+UNSURE_KEY = ('<span class="ac-unsure-key">คำพื้นแดง</span> = คำที่ระบบฟังไม่ชัดหรือไม่แน่ใจ ควรฟังซ้ำ '
+              '(แก้แล้วสีจะหายไป · มีในงานที่วิเคราะห์ด้วยเวอร์ชัน 1.18 ขึ้นไป)')
+
+
+def replace_all(state, table, old, new, remember):
+    """One click: every `old` in the open work becomes `new` (subtitles, hook, keywords, CTA, caption)."""
+    old, new = (old or "").strip(), (new or "").strip()
+    if not old or not new or old == new:
+        return (state, gr.update(), "<b>ใส่คำที่จะแทน และคำที่ถูก ให้ครบทั้งสองช่องก่อน</b><br>" + UNSURE_KEY,
+                gr.update(), gr.update())
+    note, terms, pairs = "", gr.update(), gr.update()
+    if remember:
+        g = glossary.load()
+        glossary.save(g["terms"] + [new], [[old, new]] + g["replace"])
+        note = " · จำไว้ในพจนานุกรมแล้ว งานต่อไปจะแก้ให้เอง"
+        terms, pairs = gloss_show()
+    if not state:
+        return state, gr.update(), "ยังไม่มีงานที่เปิดอยู่" + note + "<br>" + UNSURE_KEY, terms, pairs
+    project.commit(state, state.get("rows"), table, strict=False)
+    n = glossary.count(state["clips"], old)
+    glossary.fix_clips(state["clips"], {"replace": [[old, new]]})
+    project.save(state)
+    msg = f"แทน <b>{old}</b> → <b>{new}</b> แล้ว {n} จุด" if n else f"ไม่พบคำว่า <b>{old}</b> ในงานนี้"
+    return state, _table_value(state), msg + note + "<br>" + UNSURE_KEY, terms, pairs
+
+
+def marks_view(state, table):
+    """For the browser: where each subtitle row has a word the speech-to-text was not sure about."""
+    if not state:
+        return "{}"
+    try:
+        clips = project.clips_from_table(state, state.get("rows"), table, strict=False)
+    except Exception:
+        clips = state["clips"]
+    ids, out = project.by_id(state), {}
+    below = float(CFG.get("unsure_below", 0.6))
+    for c in clips:
+        for ph in c["phrases"]:
+            p = ids.get(ph.get("id"))
+            text = ph.get("text", "")
+            if not p or not text or below <= 0:
+                continue
+            s, e = project.phrase_range(ph, ids)
+            key = f"{project.mmss(s)}–{project.mmss(e)}\n{text}"
+            if key not in out:
+                spans = unsure_in([w for w in p["words"] if w["e"] > s and w["s"] < e], text, below)
+                if spans:
+                    out[key] = spans
+    return json.dumps(out, ensure_ascii=False)
+
+
 # ---------------------------------------------------------------- ③ preview
 def preview(state, video, table, *style_vals, with_media=False):
     """Live preview: a short looping clip, re-rendered whenever a style control changes.
@@ -868,7 +919,67 @@ SYNC_JS = """
     });
     if (first && key !== lastKey && !v.paused) first.scrollIntoView({block: "nearest", behavior: "smooth"});
     lastKey = key;
+    marks(tbl);
   }, 250);
+  // Words the speech-to-text was not sure about get a red background (ranges come from the server, see marks_view).
+  window.acMarks = {};
+  const marks = (tbl) => {
+    if (!window.CSS || !CSS.highlights || !window.Highlight) return;
+    const hl = new Highlight();
+    tbl.querySelectorAll('[role="row"].virtual-row, tbody tr').forEach((tr) => {
+      const time = tr.querySelector('[role="gridcell"][data-col="2"]') || tr.querySelectorAll("td")[2];
+      const cell = tr.querySelector('[role="gridcell"][data-col="3"]') || tr.querySelectorAll("td")[3];
+      if (!time || !cell || cell.querySelector("input, textarea")) return;
+      const nodes = [], walk = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+      let full = "";
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) { nodes.push([n, full.length]); full += n.data; }
+      const spans = window.acMarks[(time.innerText || "").trim() + "\\n" + full.trim()];
+      if (!spans) return;
+      const lead = full.length - full.trimStart().length;
+      const at = (pos) => {
+        for (let i = nodes.length - 1; i >= 0; i--)
+          if (pos >= nodes[i][1]) return [nodes[i][0], Math.min(pos - nodes[i][1], nodes[i][0].data.length)];
+      };
+      spans.forEach(([a, b]) => {
+        const p = at(a + lead), q = at(b + lead);
+        if (!p || !q) return;
+        const r = new Range(); r.setStart(p[0], p[1]); r.setEnd(q[0], q[1]); hl.add(r);
+      });
+    });
+    CSS.highlights.set("ac-unsure", hl);
+  };
+  // Style tab: while a position or size slider is being dragged, a guide on the preview follows it at once
+  // (the real preview takes a second to render, and comes when the slider is let go).
+  const GUIDES = {caption: ["ซับ", "bottom", "#3DFF6E"], hook: ["ป้ายฮุก", "top", "#FFE500"],
+                  cta: ["ป้าย CTA", "bottom", "#FF6B6B"]};
+  let guide = null, guideTimer = 0;
+  const dropGuide = () => { if (guide) guide.remove(); guide = null; };
+  const val = (id) => {
+    const el = document.querySelector("#" + id + " input[type=range]") || document.querySelector("#" + id + " input");
+    return el ? +el.value : NaN;
+  };
+  document.addEventListener("input", (e) => {
+    const box = e.target.closest && e.target.closest('[id^="pos-"], [id^="size-"]');
+    if (!box) return;
+    const name = box.id.split("-")[1], g = GUIDES[name], v = document.querySelector("#pv-col video");
+    if (!g || !v || !v.videoWidth) return;
+    const r = v.getBoundingClientRect(), k = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+    const w = v.videoWidth * k, h = v.videoHeight * k, left = r.left + (r.width - w) / 2, top = r.top + (r.height - h) / 2;
+    const pos = val("pos-" + name), size = val("size-" + name);
+    if (isNaN(pos) || isNaN(size)) return;
+    if (!guide) { guide = document.createElement("div"); document.body.appendChild(guide); }
+    const fs = Math.max(8, size / 1920 * h * 0.82), box_h = fs * 1.35;
+    const y = g[1] === "top" ? top + h * pos / 100 : top + h * (1 - pos / 100) - box_h;
+    guide.style.cssText = "position:fixed;z-index:9999;pointer-events:none;box-sizing:border-box;text-align:center;" +
+      "white-space:nowrap;overflow:hidden;left:" + (left + w * 0.06) + "px;width:" + (w * 0.88) + "px;top:" + y + "px;" +
+      "height:" + box_h + "px;font:700 " + fs + "px/" + (box_h - 4) + "px sans-serif;color:#fff;" +
+      "text-shadow:0 0 4px #000,0 0 4px #000;border:2px dashed " + g[2] + ";border-radius:6px;background:rgba(0,0,0,.35)";
+    guide.textContent = g[0] + " อยู่ตรงนี้";
+    clearTimeout(guideTimer);
+    guideTimer = setTimeout(dropGuide, 6000);
+  }, true);
+  document.addEventListener("loadeddata", (e) => { if (e.target.closest && e.target.closest("#pv-col")) dropGuide(); }, true);
+  window.addEventListener("scroll", dropGuide, true);
   document.addEventListener("click", (e) => {
     if (!e.target.closest || e.target.closest("input, textarea")) return;
     const td = e.target.closest('#sub-table [role="gridcell"][data-col="2"]');
@@ -913,6 +1024,17 @@ CSS = """
 #tl-canvas { display: block; }
 #tl-info { font-size: 13px; opacity: .85; margin-top: 4px; min-height: 18px; }
 .ac-hidden { display: none !important; }
+::highlight(ac-unsure) { background-color: rgba(239, 68, 68, .55); color: #fff; }
+.ac-unsure-key { background: rgba(239, 68, 68, .55); color: #fff; padding: 0 5px; border-radius: 4px; }
+#fix-row { align-items: end; }
+/* style tab: the sub-pages (ซับ / ป้ายฮุก / ...) as large buttons, the one that is open in orange */
+#style-tabs button[role="tab"] { font-size: 16px; font-weight: 600; padding: 10px 18px; margin: 0 8px 8px 0;
+  border-radius: 10px; border: 1px solid var(--border-color-primary, #d1d5db); height: auto;
+  background: var(--button-secondary-background-fill, #f3f4f6); color: var(--body-text-color, #111); }
+#style-tabs button[role="tab"].selected { background: #f59e0b; border-color: #f59e0b; color: #111; }
+#style-tabs button[role="tab"]::after { display: none; }
+.sec-head { margin: 10px 0 -4px !important; }
+.sec-head h4 { margin: 0; padding: 2px 10px; border-left: 4px solid #f59e0b; font-size: 15px; }
 """
 
 with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as demo:
@@ -967,6 +1089,15 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                 with gr.Column(scale=5):
                     gr.Markdown("ดับเบิลคลิกช่อง **ข้อความ** เพื่อแก้คำผิด ฮุก คีย์เวิร์ด หรือ CTA · `|` คือจุดขึ้นบรรทัดใหม่บนจอ · "
                                 "คลิกช่อง **เวลา** เพื่อกระโดดไปท่อนนั้น (แถวที่กำลังพูดเป็นสีส้ม) · บันทึกอัตโนมัติ")
+                    with gr.Row(equal_height=True, elem_id="fix-row"):
+                        fix_old = gr.Textbox(show_label=False, container=False, scale=3, lines=1, max_lines=1,
+                                             placeholder="แทนคำนี้ทุกที่ในงาน เช่น คูก้า")
+                        fix_new = gr.Textbox(show_label=False, container=False, scale=3, lines=1, max_lines=1,
+                                             placeholder="ด้วยคำนี้ เช่น Kooka")
+                        fix_keep = gr.Checkbox(value=True, label="จำไว้ใช้กับงานต่อไป", container=False, scale=2,
+                                               min_width=170)
+                        fix_btn = gr.Button("แทนทั้งหมด", variant="primary", size="sm", scale=2, min_width=110)
+                    fix_msg = gr.HTML(UNSURE_KEY)
                     edit_info = gr.Markdown(_describe(None, None))
                     with gr.Row(elem_classes="toolbar"):
                         up_btn = gr.Button("⬆ เลื่อนท่อนขึ้น", size="sm")
@@ -981,6 +1112,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
             with gr.Column(elem_id="tl-dock"):  # stays at the bottom of the window, like an editor's timeline
                 gr.HTML(timeline.HTML, elem_id="ac-tl")
             tl_data = gr.Textbox(visible=False)
+            mk_data = gr.Textbox(visible=False)
             tl_cmd = gr.Textbox(visible=False)
             tl_sent = gr.State("")
             tl_go = gr.Button("timeline", elem_id="tl-go", elem_classes="ac-hidden")
@@ -1035,19 +1167,23 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
         with gr.Tab("③ สไตล์ซับ", id="style"):
             with gr.Row(equal_height=False):
                 with gr.Column(scale=3, elem_classes="compact"):
-                  gr.Markdown("ปรับแล้วบันทึกให้เองทันที · งานที่ส่งมาจากมือถือ (แท็บ ⑥) ก็เรนเดอร์ด้วยสไตล์ชุดนี้",
+                  gr.Markdown("ปรับแล้วบันทึกให้เองทันที · งานที่ส่งมาจากมือถือ (แท็บ ⑥) ก็เรนเดอร์ด้วยสไตล์ชุดนี้ · "
+                              "ตอนลากตำแหน่งหรือขนาด กรอบเส้นประบนตัวอย่างจะขยับตามทันที",
                               elem_id="style-note")
-                  with gr.Tabs():
-                   with gr.Tab("ซับ"):
+                  with gr.Tabs(elem_id="style-tabs"):
+                   with gr.Tab("💬 ซับ"):
+                    gr.HTML("<h4>ตัวอักษร</h4>", elem_classes="sec-head")
                     with gr.Row():
                         template = gr.Dropdown(list(TEMPLATES), value=None, label="เทมเพลต (เลือกแล้วปรับต่อได้)")
                         font = gr.Dropdown(FONTS, value=CFG["font"], label="ฟอนต์", allow_custom_value=True)
                     with gr.Row():
                         animation = gr.Dropdown(list(ANIM_LABELS), value=_label(ANIM_LABELS, CFG["animation"]),
                                                 label="เอฟเฟคตอนขึ้น")
-                        size = gr.Slider(40, 150, value=CFG["caption_size"], step=2, label="ขนาดฟอนต์")
+                        size = gr.Slider(40, 150, value=CFG["caption_size"], step=2, label="ขนาดฟอนต์",
+                                         elem_id="size-caption")
                     text_style = gr.Radio(list(STYLE_LABELS), value=_label(STYLE_LABELS, CFG["text_style"]),
                                           label="สไตล์ตัวอักษร")
+                    gr.HTML("<h4>สี</h4>", elem_classes="sec-head")
                     with gr.Row():
                         color = gr.ColorPicker(value=CFG["font_color"], label="ตัวอักษร")
                         outline = gr.ColorPicker(value=CFG["outline_color"], label="ขอบ/กล่อง/แสง/เงา")
@@ -1056,24 +1192,26 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     with gr.Row():
                         width = gr.Slider(0, 16, value=CFG["outline_width"], step=1, label="ความหนาขอบ")
                         bg_opacity = gr.Slider(0, 100, value=CFG["bg_opacity"], step=5, label="ความทึบกล่อง/เงา (%)")
+                    gr.HTML("<h4>ไฮไลท์คำ</h4>", elem_classes="sec-head")
                     with gr.Row():
                         keyword_fx = gr.Dropdown(list(KW_LABELS), value=_label(KW_LABELS, CFG["keyword_fx"]),
                                                  label="ไฮไลท์คีย์เวิร์ด")
                         active_word = gr.Checkbox(value=CFG["active_word"], label="ไฮไลท์คำที่กำลังพูด (ทีละคำ)")
+                    gr.HTML("<h4>ตำแหน่งและจังหวะ</h4>", elem_classes="sec-head")
                     with gr.Row():
-                        pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1,
+                        pos = gr.Slider(3, 95, value=CFG["caption_pos_pct"], step=1, elem_id="pos-caption",
                                         label="ตำแหน่ง (% จากล่าง: 5 ล่าง · 50 กลาง · 90 บน)")
                         caption_timing = gr.Radio(list(TIMING_LABELS),
                                                   value=_label(TIMING_LABELS, CFG["caption_timing"]),
                                                   label="จังหวะขึ้นซับ")
 
-                   with gr.Tab("ป้ายฮุก"):
+                   with gr.Tab("🏷️ ป้ายฮุก"):
                     hook_c, hook_tmpl = _label_tab("hook", "ฮุก", "ตำแหน่ง (% จากขอบบน)", "แสดงกี่วินาทีตอนต้นคลิป")
 
-                   with gr.Tab("ป้าย CTA"):
+                   with gr.Tab("🛒 ป้าย CTA"):
                     cta_c, cta_tmpl = _label_tab("cta", " CTA", "ตำแหน่ง (% จากขอบล่าง)", "แสดงกี่วินาทีท้ายคลิป")
 
-                   with gr.Tab("ภาพแทรก"):
+                   with gr.Tab("🖼️ ภาพแทรก"):
                     gr.Markdown("ใช้กับแถวซับที่ใส่หมายเลขภาพไว้ในแท็บ ② · ปรับแล้วตัวอย่างทางขวาจะแสดงภาพแทรกภาพแรกของงาน")
                     media_mode = gr.Radio(list(MEDIA_MODE_LABELS), value=_label(MEDIA_MODE_LABELS, CFG["media_mode"]),
                                           label="รูปแบบ")
@@ -1086,7 +1224,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                         media_card_pos = gr.Slider(15, 85, value=CFG["media_card_pos"], step=1,
                                                    label="แบบการ์ด: ตำแหน่งกึ่งกลาง (% จากขอบบน)")
 
-                   with gr.Tab("เสียงเอฟเฟค"):
+                   with gr.Tab("🔊 เสียงเอฟเฟค"):
                     sfx_level = gr.Slider(0, 150, value=CFG["sfx_level"], step=5, label="ความดังเสียงเอฟเฟครวม (%)")
                     gr.Markdown("เลือกเสียงของแต่ละจังหวะ กด ▶ เพื่อฟัง · \"สุ่ม\" จะสุ่มเสียงในกลุ่มที่เข้ากันทุกครั้งที่เรนเดอร์")
                     sfx_dd, sfx_btn = {}, {}
@@ -1158,6 +1296,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     tl_sync = dict(fn=timeline_view, inputs=[state, table, sel_row, tl_sent], outputs=[tl_data, tl_sent],
                    show_progress="hidden")
     tl_push = dict(fn=None, inputs=[tl_data], outputs=None, js="(d) => { if (window.acTL) window.acTL.load(d); }")
+    mk_sync = dict(fn=marks_view, inputs=[state, table], outputs=mk_data, show_progress="hidden")
+    mk_push = dict(fn=None, inputs=[mk_data], outputs=None,
+                   js="(d) => { try { window.acMarks = JSON.parse(d || '{}'); } catch (e) { window.acMarks = {}; } }")
     analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
                       show_progress_on=logbox).then(**pv).then(**tl_sync).then(**tl_push)
     open_btn.click(open_project, proj_dd, LOAD_OUTS).then(**pv).then(**tl_sync).then(**tl_push)
@@ -1179,6 +1320,12 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     table.select(on_select, state, [sel_row, edit_info], show_progress="hidden").then(**tl_sync).then(**tl_push)
     table.input(autosave, [state, table], state, show_progress="hidden")
     table.change(**tl_sync).then(**tl_push)            # any edit redraws the timeline
+    table.change(**mk_sync).then(**mk_push)            # ... and the marks on unsure words
+    edit_tab.select(**mk_sync).then(**mk_push)
+    FIX_IO = dict(fn=replace_all, inputs=[state, table, fix_old, fix_new, fix_keep],
+                  outputs=[state, table, fix_msg, gloss_terms, gloss_pairs])
+    fix_btn.click(**FIX_IO).then(**pv)
+    fix_new.submit(**FIX_IO).then(**pv)
     edit_tab.select(**tl_sync).then(**tl_push)
     tl_go.click(timeline_op, [state, table, sel_row, tl_cmd, syl], [state, table, sel_row, edit_info],
                 js="(s, t, r, c, y) => [s, t, r, window.acTL ? window.acTL.takeCmd() : '[]', y]",

@@ -68,6 +68,8 @@ DEFAULTS = {
     # Filler words cut out of the sound even if Claude kept them. เออ / อ่า / อ้า are also real words: those are
     # cut only where the subtitle text no longer has them (see render.find_fillers).
     "fillers": ["เอ่อ", "อ่า", "อืม", "อึม", "เอิ่ม", "อ้า", "เออ"],
+    # Tab ②: words the speech-to-text gave a lower probability than this get a red background (0 = never)
+    "unsure_below": 0.6,
 }
 
 

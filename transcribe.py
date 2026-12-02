@@ -1,8 +1,10 @@
 """Thai speech-to-text with word timestamps (faster-whisper), cached per file."""
+import difflib
 import glob
 import hashlib
 import json
 import os
+import re
 import site
 import subprocess
 
@@ -31,7 +33,8 @@ def _add_cuda_dlls():
 
 def _cache_key(path, model_size, prompt):
     st = os.stat(path)
-    raw = f"{os.path.basename(path)}|{st.st_size}|{int(st.st_mtime)}|{model_size}|{prompt}"
+    # "|p": results from before v1.18 have no word probabilities ("p"), so they are not reused
+    raw = f"{os.path.basename(path)}|{st.st_size}|{int(st.st_mtime)}|{model_size}|{prompt}|p"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -75,7 +78,8 @@ def _run(audio, model_size, device, compute, prompt, log, progress):
     last_report = 0
     for seg in segments:
         for w in seg.words or []:
-            words.append({"s": round(w.start, 3), "e": round(w.end, 3), "t": w.word, "seg": seg.id})
+            words.append({"s": round(w.start, 3), "e": round(w.end, 3), "t": w.word, "seg": seg.id,
+                          "p": round(float(w.probability), 3)})
         progress(min(seg.end / total, 1.0), f"ถอดเสียง {seg.end / 60:.1f} / {total / 60:.1f} นาที")
         if seg.end - last_report > 60:
             last_report = seg.end
@@ -115,6 +119,12 @@ _LEADING = set("เแโใไ")                        # never the last one
 _STRAY = 3          # letters: a longer piece before a pause is not a slip of Whisper's timing
 _STRAY_TIME = 0.15  # seconds given to a piece that is moved next to the rest of its word
 _MAX_WORD = 3.0     # seconds: a longer "word" is a transcription glitch and may be cut inside
+# A price or a long number is often said slowly, with a pause to think in the middle ("12," ... "500 บาท"). The parts
+# stay in one phrase, so the pause is kept as spoken and nothing can be selected or cut halfway through the number.
+_NUM_PAUSE = 2.5    # seconds: a longer silence inside a number is cut like any other
+_NUM = "ศูนย์|หนึ่ง|เอ็ด|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน"
+_NUM_WORD = re.compile(f"(?:{_NUM})+")
+_NUM_UNIT = ("บาท", "เปอร์เซ็นต์", "%")
 
 
 def _text(ws):
@@ -147,6 +157,19 @@ def _may_cut(left, right):
     if a.isascii() and b.isascii() and a.isalnum() and b.isalnum():
         return False
     return b not in _DEPENDENT and a not in _LEADING
+
+
+def _same_number(left, right):
+    """Whether the text on the right goes on with the number the text on the left ends in (or is its unit)."""
+    a, b = left.rstrip(), right.lstrip()
+    if not a or not b:
+        return False
+    digits = a[-1].isdigit() or (a[-1] in ",." and a[-2:-1].isdigit())
+    if digits and b[0].isdigit():  # "12," + "500", "12" + "500" - but "500" + " 2 ชิ้น" are two numbers
+        return a[-1] in ",." or (a == left and b == right)
+    if not digits and not _NUM_WORD.fullmatch(_tokens(a[-24:])[-1]):
+        return False
+    return b[0].isdigit() or b.startswith(_NUM_UNIT) or bool(_NUM_WORD.fullmatch(_tokens(b[:24])[0]))
 
 
 def _pause(a, b, gap):
@@ -256,20 +279,24 @@ def _units(ws):
 
 def build_phrases(words, gap=0.35, max_len=7.0):
     """Group words into short phrases split at pauses, never inside a word — the unit Claude selects."""
-    stretches = []
-    for w in _retime(words, gap):
+    stretches, ws = [], _retime(words, gap)
+    for i, w in enumerate(ws):
         prev = stretches[-1][-1] if stretches else None
-        if prev and (not _pause(prev, w, gap) or not _may_cut(prev["t"], w["t"])):
+        if prev and (not _pause(prev, w, gap) or not _may_cut(prev["t"], w["t"])
+                     or (w["s"] - prev["e"] <= _NUM_PAUSE
+                         and _same_number(_text(stretches[-1][-12:]), _text(ws[i:i + 12])))):
             stretches[-1].append(w)
         else:
             stretches.append([w])
     phrases = []
     for stretch in stretches:
-        cur = []
-        for unit in _units(stretch):
+        cur, units = [], _units(stretch)
+        for k, unit in enumerate(units):
             if cur and (unit[-1]["e"] - cur[0]["s"] > max_len or unit[0]["seg"] != cur[-1]["seg"]):
-                phrases.append(cur)
-                cur = []
+                ahead = [w for u in units[k:k + 3] for w in u]
+                if unit[-1]["e"] - cur[0]["s"] > 2 * max_len or not _same_number(_text(cur[-12:]), _text(ahead)):
+                    phrases.append(cur)
+                    cur = []
             cur = cur + unit
         phrases.append(cur)
     out = []
@@ -279,4 +306,53 @@ def build_phrases(words, gap=0.35, max_len=7.0):
             out.append({"id": i, "s": ws[0]["s"], "e": ws[-1]["e"], "text": text, "words": ws})
     for i, p in enumerate(out):  # re-number densely
         p["id"] = i
+    return out
+
+
+# ---------------------------------------------------------------- words Whisper was not sure about
+def unsure_spans(words, below=0.6):
+    """[(start, end)] in the text the words spell: the words Whisper gave a low probability ("p", new in v1.18)."""
+    text, probs = _text(words), []
+    for i, w in enumerate(words):
+        if w.get("p") is None:
+            return []
+        # the first piece after a silence scores low whatever was said: it tells nothing
+        first = i == 0 or words[i - 1]["seg"] != w["seg"]
+        probs += [None if first else w["p"]] * len(w["t"])
+    toks, pos = [], 0
+    for tok in _tokens(text):
+        got = [p for p in probs[pos:pos + len(tok)] if p is not None]
+        toks.append([pos, pos + len(tok), tok, bool(tok.strip()) and bool(got) and min(got) < below])
+        pos += len(tok)
+    spans = []
+    for k, (a, b, tok, low) in enumerate(toks):
+        if not low:
+            continue
+        # a name the dictionary does not have comes out of the tokenizer in pieces: mark all of it
+        while k > 0 and toks[k - 1][2].strip() and not toks[k - 1][2].isascii() and not _known(toks[k - 1][2]):
+            k -= 1
+            a = toks[k][0]
+        j = next(i for i, t in enumerate(toks) if t[1] == b)
+        while j + 1 < len(toks) and toks[j + 1][2].strip() and not toks[j + 1][2].isascii() and not _known(toks[j + 1][2]):
+            j += 1
+            b = toks[j][1]
+        if spans and a <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(b, spans[-1][1]))
+        else:
+            spans.append((a, b))
+    return spans
+
+
+def unsure_in(words, text, below=0.6):
+    """The unsure words that still stand in the subtitle text as they were heard: [(start, end)] in `text`."""
+    spans = unsure_spans(words, below)
+    if not spans:
+        return []
+    blocks = difflib.SequenceMatcher(None, _text(words), text, autojunk=False).get_matching_blocks()
+    out = []
+    for a, b in spans:
+        for m in blocks:
+            if m.a <= a and b <= m.a + m.size:
+                out.append((a - m.a + m.b, b - m.a + m.b))
+                break
     return out
