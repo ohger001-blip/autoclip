@@ -12,7 +12,15 @@ import updater
 
 CFG = load_settings()
 RESTARTED = False
+URL = "http://127.0.0.1:7860"
+WINDOW_PROFILE = os.path.join(APP_DIR, "cache", "window")  # the browser profile of the program's own window
 if __name__ == "__main__":
+    import window
+
+    if window.is_running(URL):  # started a second time: the program is running - bring its window back, no more
+        print("[AutoClip] โปรแกรมเปิดอยู่แล้ว จึงเปิดหน้าต่างของโปรแกรมให้ใหม่ (ปิดหน้าต่างดำบานนี้ได้เลย)", flush=True)
+        window.open_window(URL, WINDOW_PROFILE, CFG.get("own_window", True))
+        raise SystemExit(0)
     RESTARTED = updater.consume_restart_flag()
     if CFG.get("auto_update", True) and not RESTARTED:
         updater.auto_update(CFG)  # installs a newer version and relaunches (via run.bat) if there is one
@@ -51,7 +59,7 @@ NCOL = 5  # table columns: clip, kind, time, text, insert number
 HEADERS = project.HEADERS[:NCOL]
 SFX_DIR = os.path.join(APP_DIR, "sfx")
 SFX_EVENTS = [("sfx_open", "ตอนเปิดคลิป", "open"), ("sfx_cut", "ตอนตัดข้ามท่อน", "transition"),
-              ("sfx_keyword", "ท่อนที่มีคีย์เวิร์ด", "accent"), ("sfx_price", "ท่อนพูดถึงราคา / โปร / ตัวเลข", "money"),
+              ("sfx_keyword", "ท่อนที่มีคีย์เวิร์ด", "accent"), ("sfx_price", "ตอนพูดราคา (ดังตรงคำบอกราคา) / ท่อนโปร-ส่วนลด", "money"),
               ("sfx_cta", "ตอนป้าย CTA ขึ้น", "end"), ("sfx_typing", "เสียงพิมพ์ (เฉพาะเอฟเฟคพิมพ์ดีด)", "accent"),
               ("sfx_media", "ตอนภาพแทรกขึ้น", "transition")]
 INT_KEYS = {"sfx_level", "caption_size", "caption_syllables", "caption_pos_pct", "outline_width", "bg_opacity",
@@ -481,6 +489,10 @@ def products_edit(state, df, ticks, pick):
     if len(vals) != len(ps):  # rows were added or removed by hand: show the real list again
         v = products_view(state, pick)
         return (state, v[1], v[2], gr.update(), v[4], v[5], v[6], v[7], v[8])
+    if project.wiped([p.get("name") for p in ps], [(list(r) + [""] * 2)[1] for r in vals]) >= 2:
+        gr.Warning(WIPED)  # an emptied name takes a product off the list: several at once is a slip of the hand
+        v = products_view(state, pick)
+        return (state, v[1], v[2], gr.update(), v[4], v[5], v[6], v[7], v[8])
     keep, redraw, check = [], [], []
     for p, r in zip(ps, vals):
         name, price, note = (("" if x is None else str(x)).strip() for x in (list(r) + [""] * 4)[1:4])
@@ -677,15 +689,25 @@ def use_inbox(path):
 
 
 # ---------------------------------------------------------------- ② edit
+WIPED = "ข้อความหลายช่องถูกล้างพร้อมกัน จึงไม่บันทึกและคืนข้อความเดิมให้แล้ว (ถ้าตั้งใจลบ ให้ลบทีละช่อง)"
+
+
 def autosave(state, table):
-    """Every table edit goes to project.json, so nothing is lost if the app is closed."""
+    """Every table edit goes to project.json, so nothing is lost if the app is closed. Outputs: state, table.
+    Several texts emptied in one go (a row or column selected, then Delete) are not saved: the table gets its
+    texts back."""
     if state:
         try:
+            shown = project.table(state)[0]
+            new = table.iloc[:, project.COL_TEXT].tolist() if table is not None else []
+            if len(new) == len(shown) and project.wiped([r[project.COL_TEXT] for r in shown], new) >= 2:
+                gr.Warning(WIPED)
+                return state, _table_value(state)
             project.commit(state, state.get("rows"), table, strict=False)
             project.save(state)
         except Exception:
             pass
-    return state
+    return state, gr.update()
 
 
 def on_select(state, evt: gr.SelectData):
@@ -972,12 +994,22 @@ def replace_all(state, table, old, new, remember):
     if not state:
         return state, gr.update(), "ยังไม่มีงานที่เปิดอยู่" + note + "<br>" + UNSURE_KEY, terms, pairs
     project.commit(state, state.get("rows"), table, strict=False)
-    n = glossary.count(state["clips"], old)
+    counts = glossary.count_all(state["clips"], state.get("products"), old)
+    n = sum(counts.values())
     glossary.fix_clips(state["clips"], {"replace": [[old, new]]})
     glossary.fix_products(state.get("products"), {"replace": [[old, new]]})
     _redraw_products(state, new)
     project.save(state)
-    msg = f"แทน <b>{old}</b> → <b>{new}</b> แล้ว {n} จุด" if n else f"ไม่พบคำว่า <b>{old}</b> ในงานนี้"
+    a, b = html.escape(old), html.escape(new)
+    if n:  # said twice: a pop-up that cannot be missed, and the line that stays under the boxes
+        where = " · ".join(f"{label} {counts[k]}" for k, label in (
+            ("subs", "ซับ"), ("labels", "ฮุก/คีย์เวิร์ด/CTA"), ("posts", "ชื่อคลิปและแคปชัน"),
+            ("products", "รายการสินค้า")) if counts[k])
+        msg = f"<span class='fix-ok'>✅ แทน <b>{a}</b> → <b>{b}</b> สำเร็จ <b>{n} จุด</b> ({where})</span>"
+        gr.Info(f"แทน “{old}” เป็น “{new}” สำเร็จ {n} จุด")
+    else:
+        msg = f"<span class='fix-none'>ไม่พบคำว่า <b>{a}</b> ในงานนี้ จึงไม่มีอะไรถูกแทน</span>"
+        gr.Warning(f"ไม่พบคำว่า “{old}” ในงานนี้")
     return state, _table_value(state), msg + note + "<br>" + UNSURE_KEY, terms, pairs
 
 
@@ -1058,26 +1090,42 @@ def _clip_duration(proj, clip):
 
 
 def _render_views(proj):
-    """(gallery, files, notes) of everything rendered so far in this project."""
-    gallery, files, notes = [], [], []
+    """(gallery, files, notes) of everything rendered so far in this work. Every render is kept under a name of
+    its own (clip01.mp4, clip01_v2.mp4, ...): the gallery and the files show them all, oldest first. The notes
+    are about the latest render of each clip - the one that gets posted."""
+    clips = {int(c["uid"]): c for c in proj["clips"]}
+    vers = project.versions(proj)
+    many = {}
+    for r in vers:
+        many[r["uid"]] = many.get(r["uid"], 0) + 1
+    lg = proj.get("long") or {}
+    gallery, files = [], []
+    for r in vers:
+        c = clips.get(r["uid"]) if r["uid"] is not None else None
+        if r["uid"] is None:
+            label = (f"คลิปยาว รวม {len(lg.get('uids') or [])} คลิป ({_mmss(lg.get('dur', 0))})" if r["current"]
+                     else "คลิปยาว")
+        elif c is None:
+            label = f"คลิป {r['uid']} (คลิปนี้ถูกลบจากงานแล้ว)"
+        else:
+            label = project.clip_label(c) + (f" ({c['rendered'].get('dur', 0):.0f}s)" if r["current"] else "")
+        if many[r["uid"]] > 1 or not r["current"]:  # more than one render of it: say which round, and when
+            label += (f" · รอบ {r['v']} {'ล่าสุด' if r['current'] else 'เก่า'} · "
+                      + time.strftime("%H:%M", time.localtime(r["at"])))
+        gallery.append((r["path"], label))
+        files.append(r["path"])
+        if os.path.isfile(r["path"][:-4] + ".txt"):
+            files.append(r["path"][:-4] + ".txt")
+    notes = []
     for clip, path in project.rendered(proj):
         dur = clip["rendered"].get("dur", 0)
-        gallery.append((path, f"{project.clip_label(clip)} ({dur:.0f}s)"))
-        files.append(path)
-        txt = path[:-4] + ".txt"
-        if os.path.isfile(txt):
-            files.append(txt)
         notes.append(f"**คลิป {project.clip_label(clip)}** · {dur:.0f} วิ · มุมขาย: {clip.get('angle', '-')} · "
                      f"ไฟล์ `{os.path.basename(path)}`\n\n{project.post_text(clip)}")
-    lg, path = proj.get("long"), project.long_file(proj)
-    if lg and os.path.isfile(path):  # the long video made of several clips comes last
-        n, dur = len(lg.get("uids") or []), lg.get("dur", 0)
-        gallery.append((path, f"คลิปยาว รวม {n} คลิป ({_mmss(dur)})"))
-        files.append(path)
-        txt, text = path[:-4] + ".txt", ""
-        if os.path.isfile(txt):
-            files.append(txt)
-            with open(txt, encoding="utf-8") as f:
+    path = project.long_file(proj)
+    if lg and os.path.isfile(path):
+        n, dur, text = len(lg.get("uids") or []), lg.get("dur", 0), ""
+        if os.path.isfile(path[:-4] + ".txt"):
+            with open(path[:-4] + ".txt", encoding="utf-8") as f:
                 text = f.read().strip()
         notes.append(f"**คลิปยาว รวม {n} คลิป** · ยาว {_mmss(dur)} · ไฟล์ `{os.path.basename(path)}`\n\n{text}")
     return gallery, files, "\n\n---\n\n".join(notes)
@@ -1146,7 +1194,7 @@ def render_sel(state, table, picks, cta_all, music, subtitles, use_sfx, zoom, *s
             job = dict(clip)
             if (cta_all or "").strip():
                 job["cta_text"] = cta_all.strip()
-            out_path = project.clip_file(state, clip)
+            out_path = project.new_clip_file(state, clip)  # a name of its own: earlier renders stay
             log(f"เรนเดอร์ {i}/{len(todo)}: คลิป {project.clip_label(clip)}")
             progress((i - 1) / len(todo), desc=f"เรนเดอร์ {i}/{len(todo)}")
             yield out()
@@ -1156,14 +1204,16 @@ def render_sel(state, table, picks, cta_all, music, subtitles, use_sfx, zoom, *s
                                   _path(music), subtitles, use_sfx, zoom, log, media=media)
             except Exception as e:
                 log(f"  คลิป {clip['uid']} เรนเดอร์ไม่สำเร็จ: {e}")
+                project.discard(out_path)
                 continue
             with open(out_path[:-4] + ".txt", "w", encoding="utf-8") as f:
                 f.write(project.post_text(clip) + "\n")
-            clip["rendered"] = {"dur": round(dur, 2), "at": time.time(), "sig": _sig(clip, style)}
+            clip["rendered"] = {"dur": round(dur, 2), "at": time.time(), "sig": _sig(clip, style),
+                                "file": os.path.basename(out_path)}
             project.save(state)
             log(f"  ✓ เสร็จ ({dur:.0f} วิ) → {os.path.basename(out_path)}")
             yield out()
-        log(f"เสร็จ · ไฟล์อยู่ที่ {state['dir']}")
+        log(f"เสร็จ · ไฟล์อยู่ที่ {state['dir']} (เรนเดอร์ซ้ำได้ไฟล์ชื่อใหม่ ไฟล์รอบก่อนไม่ถูกทับ)")
         log("แก้ซับหรือสไตล์เพิ่มได้ แล้วกลับมาเรนเดอร์เฉพาะคลิปที่แก้ (ไม่ต้องวิเคราะห์ใหม่)")
     except Exception as e:
         log(f"ผิดพลาด: {e}")
@@ -1238,21 +1288,37 @@ def render_long_ui(state, table, picks, cta_all, music, subtitles, use_sfx, zoom
     def step(i, n):
         progress(i / (n + 1), desc=f"คลิปยาว: เรนเดอร์ส่วนที่ {i + 1}/{n}" if i < n else "คลิปยาว: ต่อทุกส่วนเข้าด้วยกัน…")
 
-    path = project.long_file(state)
+    path = project.new_long_file(state)  # a name of its own: earlier long videos stay
     try:
         dur = render_long(state["src"], jobs, ids, path, os.path.join(state["dir"], "_long"), cfg,
                           ensure_sfx(SFX_DIR, log), _path(music), subtitles, use_sfx, zoom, log,
                           project.media_for_render(state), step)
     except Exception as e:
         log(f"ทำคลิปยาวไม่สำเร็จ: {str(e)[:600]}")
+        project.discard(path)
         yield out()
         return
     with open(path[:-4] + ".txt", "w", encoding="utf-8") as f:
         f.write(_long_text(state, chosen) + "\n")
-    state["long"] = {"uids": [c["uid"] for c in chosen], "dur": round(dur, 2), "at": time.time()}
+    state["long"] = {"uids": [c["uid"] for c in chosen], "dur": round(dur, 2), "at": time.time(),
+                     "file": os.path.basename(path)}
     project.save(state)
     log(f"✓ คลิปยาวเสร็จ (ยาว {_mmss(dur)}) → {os.path.basename(path)} · คลิปสั้นเดิมไม่ถูกแตะ")
     yield out()
+
+
+def set_pos(cmd, _=None):
+    """Tab ③: the subtitle or a label was dragged on the preview; its position slider follows.
+    cmd = '{"name": "caption" | "hook" | "cta", "pos": percent}'. Outputs: the three position sliders."""
+    try:
+        d = json.loads(cmd or "{}")
+        name, p = d.get("name"), int(round(float(d.get("pos"))))
+    except (ValueError, TypeError, AttributeError):
+        name, p = None, 0
+    if name not in ("caption", "hook", "cta"):
+        return gr.update(), gr.update(), gr.update()
+    p = max(3 if name == "caption" else 2, min(95, p))
+    return tuple(gr.update(value=p) if name == n else gr.update() for n in ("caption", "hook", "cta"))
 
 
 def set_mouth(on):
@@ -1428,25 +1494,104 @@ SYNC_JS = """
     const el = document.querySelector("#" + id + " input[type=range]") || document.querySelector("#" + id + " input");
     return el ? +el.value : NaN;
   };
+  const frameOf = (v) => {  // where the picture itself sits inside the player (it is letterboxed)
+    const r = v.getBoundingClientRect(), k = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+    const w = v.videoWidth * k, h = v.videoHeight * k;
+    return {left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, w: w, h: h};
+  };
+  const showGuide = (name, pos, size, f, note) => {
+    const g = GUIDES[name];
+    if (!guide) { guide = document.createElement("div"); document.body.appendChild(guide); }
+    const fs = Math.max(8, size / 1920 * f.h * 0.82), box_h = fs * 1.35;
+    const y = g[1] === "top" ? f.top + f.h * pos / 100 : f.top + f.h * (1 - pos / 100) - box_h;
+    guide.style.cssText = "position:fixed;z-index:9999;pointer-events:none;box-sizing:border-box;text-align:center;" +
+      "white-space:nowrap;overflow:hidden;left:" + (f.left + f.w * 0.06) + "px;width:" + (f.w * 0.88) + "px;top:" + y + "px;" +
+      "height:" + box_h + "px;font:700 " + fs + "px/" + (box_h - 4) + "px sans-serif;color:#fff;" +
+      "text-shadow:0 0 4px #000,0 0 4px #000;border:2px dashed " + g[2] + ";border-radius:6px;background:rgba(0,0,0,.35)";
+    guide.textContent = g[0] + " อยู่ตรงนี้" + (note || "");
+    clearTimeout(guideTimer);
+    guideTimer = setTimeout(dropGuide, 6000);
+  };
   document.addEventListener("input", (e) => {
     const box = e.target.closest && e.target.closest('[id^="pos-"], [id^="size-"]');
     if (!box) return;
-    const name = box.id.split("-")[1], g = GUIDES[name], v = document.querySelector("#pv-col video");
-    if (!g || !v || !v.videoWidth) return;
-    const r = v.getBoundingClientRect(), k = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
-    const w = v.videoWidth * k, h = v.videoHeight * k, left = r.left + (r.width - w) / 2, top = r.top + (r.height - h) / 2;
+    const name = box.id.split("-")[1], v = document.querySelector("#pv-col video");
+    if (!GUIDES[name] || !v || !v.videoWidth) return;
     const pos = val("pos-" + name), size = val("size-" + name);
     if (isNaN(pos) || isNaN(size)) return;
-    if (!guide) { guide = document.createElement("div"); document.body.appendChild(guide); }
-    const fs = Math.max(8, size / 1920 * h * 0.82), box_h = fs * 1.35;
-    const y = g[1] === "top" ? top + h * pos / 100 : top + h * (1 - pos / 100) - box_h;
-    guide.style.cssText = "position:fixed;z-index:9999;pointer-events:none;box-sizing:border-box;text-align:center;" +
-      "white-space:nowrap;overflow:hidden;left:" + (left + w * 0.06) + "px;width:" + (w * 0.88) + "px;top:" + y + "px;" +
-      "height:" + box_h + "px;font:700 " + fs + "px/" + (box_h - 4) + "px sans-serif;color:#fff;" +
-      "text-shadow:0 0 4px #000,0 0 4px #000;border:2px dashed " + g[2] + ";border-radius:6px;background:rgba(0,0,0,.35)";
-    guide.textContent = g[0] + " อยู่ตรงนี้";
-    clearTimeout(guideTimer);
-    guideTimer = setTimeout(dropGuide, 6000);
+    showGuide(name, pos, size, frameOf(v), "");
+  }, true);
+  // The subtitle and the labels can be grabbed on the preview and dragged up or down. The server says where they
+  // are (window.acPos, with every new preview); letting go hands the new position over (hidden #pos-go button),
+  // the position slider follows and the preview is made again.
+  window.acPos = null;
+  window.acDrag = "";
+  const LIMIT = {caption: [3, 95], hook: [2, 95], cta: [2, 95]};
+  const grabbable = (v, fy) => {  // what is under the pointer; fy = 0 at the top of the picture, 1 at the bottom
+    const P = window.acPos;
+    if (!P) return null;
+    const t = v.currentTime || 0;
+    let best = null, bestD = 9;
+    ["caption", "hook", "cta"].forEach((name) => {
+      const p = P[name];
+      if (!p || !p.on) return;
+      if (name === "hook" && t > Math.min(p.dur || 3, 2.6) + 0.1) return;  // labels can be grabbed while they show
+      if (name === "cta" && t < 2.9) return;
+      const bh = Math.max(0.05, (p.size || 80) / 1920 * 1.35 * 2);          // room for two lines
+      const c = GUIDES[name][1] === "top" ? p.pos / 100 + bh / 2 : 1 - p.pos / 100 - bh / 2;
+      const d = Math.abs(fy - c);
+      if (d <= bh / 2 + 0.03 && d < bestD) { best = name; bestD = d; }
+    });
+    return best;
+  };
+  let drag = null, dragEnd = 0;
+  document.addEventListener("pointerdown", (e) => {
+    const v = document.querySelector("#pv-col video");
+    if (!v || !v.videoWidth || e.button !== 0 || !e.target.closest || !e.target.closest("#pv-col")) return;
+    const f = frameOf(v), fx = (e.clientX - f.left) / f.w, fy = (e.clientY - f.top) / f.h;
+    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return;
+    const name = grabbable(v, fy);
+    if (!name) return;
+    drag = {name: name, y0: e.clientY, pos0: window.acPos[name].pos, pos: window.acPos[name].pos, f: f, moved: false};
+    v.pause();
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  document.addEventListener("pointermove", (e) => {
+    const v = document.querySelector("#pv-col video");
+    if (!v) return;
+    if (!drag) {  // the pointer shows what can be grabbed
+      if (v.videoWidth && e.target.closest && e.target.closest("#pv-col")) {
+        const f = frameOf(v), fx = (e.clientX - f.left) / f.w, fy = (e.clientY - f.top) / f.h;
+        v.style.cursor = (fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1 && grabbable(v, fy)) ? "ns-resize" : "";
+      }
+      return;
+    }
+    const d = (e.clientY - drag.y0) / drag.f.h * 100, lim = LIMIT[drag.name];
+    drag.pos = Math.round(Math.max(lim[0], Math.min(lim[1], drag.pos0 + (GUIDES[drag.name][1] === "top" ? d : -d))));
+    if (Math.abs(e.clientY - drag.y0) > 3) drag.moved = true;
+    if (drag.moved) showGuide(drag.name, drag.pos, window.acPos[drag.name].size, drag.f, " · ปล่อยเมาส์เพื่อวาง");
+    e.preventDefault();
+  }, true);
+  const drop = () => {
+    if (!drag) return;
+    const d = drag, v = document.querySelector("#pv-col video");
+    drag = null;
+    dragEnd = Date.now();
+    if (d.moved && d.pos !== d.pos0) {
+      window.acPos[d.name].pos = d.pos;
+      window.acDrag = JSON.stringify({name: d.name, pos: d.pos});
+      const go = document.querySelector("#pos-go");
+      if (go) go.click();
+    } else {
+      dropGuide();
+    }
+    if (v) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
+  };
+  document.addEventListener("pointerup", drop, true);
+  document.addEventListener("pointercancel", drop, true);
+  document.addEventListener("click", (e) => {  // the click that ends a drag must not reach the player
+    if (Date.now() - dragEnd < 400 && e.isTrusted && e.target.closest && e.target.closest("#pv-col")) { e.preventDefault(); e.stopPropagation(); }
   }, true);
   document.addEventListener("loadeddata", (e) => { if (e.target.closest && e.target.closest("#pv-col")) dropGuide(); }, true);
   window.addEventListener("scroll", dropGuide, true);
@@ -1479,7 +1624,7 @@ CSS = """
 #sub-table [role="gridcell"][data-col="2"] { cursor: pointer; }
 .compact .form { gap: 6px; }
 .toolbar button { min-width: 0 !important; }
-#tl-dock { position: sticky; bottom: 0; z-index: 30; background: var(--body-background-fill, #fff);
+#tl-dock { position: sticky; bottom: 0; z-index: 45; background: var(--body-background-fill, #fff);  /* over Gradio's field labels (40), under its menus (50) */
   padding: 8px 0 4px; box-shadow: 0 -8px 14px -10px rgba(0, 0, 0, .45); }
 #ac-tl { padding: 0 !important; border: 0 !important; }
 #ac-tl .tl-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 2px 0 6px; }
@@ -1497,6 +1642,14 @@ CSS = """
 ::highlight(ac-unsure) { background-color: rgba(239, 68, 68, .55); color: #fff; }
 .ac-unsure-key { background: rgba(239, 68, 68, .55); color: #fff; padding: 0 5px; border-radius: 4px; }
 #fix-row { align-items: end; }
+.fix-ok, .fix-none { display: inline-block; padding: 5px 12px; border-radius: 8px; font-size: 1.08em; margin: 2px 0 4px; }
+.fix-ok { background: rgba(34, 197, 94, .16); border: 1px solid rgba(34, 197, 94, .55); }
+.fix-none { background: rgba(245, 158, 11, .16); border: 1px solid rgba(245, 158, 11, .55); }
+/* the tables' own buttons - select a whole row or column, the menu that adds and deletes rows - are hidden: touched
+   by accident they empty texts or leave the table out of step with the work */
+#sub-table .selection-button, #sub-table .cell-menu-button, #sub-table .cell-menu,
+#prod-table .selection-button, #prod-table .cell-menu-button, #prod-table .cell-menu,
+#post-table .selection-button, #post-table .cell-menu-button, #post-table .cell-menu { display: none !important; }
 .pd-head { margin: 2px 0 4px; }
 .pd-foot { opacity: .7; font-size: .9em; margin-bottom: 4px; }
 .pd-warn { color: #e8590c; font-weight: 600; }
@@ -1755,6 +1908,10 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                 with gr.Column(scale=2, elem_id="pv-col"):
                     preview_vid = gr.Video(label="ตัวอย่าง (อัปเดตเองเมื่อปรับค่า)", height=640, autoplay=True,
                                            loop=True, interactive=False, buttons=[])
+                    gr.Markdown("**ลากซับบนภาพตัวอย่างขึ้นลงได้เลย** · ป้ายฮุกและป้าย CTA ก็ลากได้ ตอนที่ป้ายนั้นขึ้นอยู่",
+                                elem_classes="pd-foot")
+                    pos_cmd = gr.Textbox(visible=False)
+                    pos_go = gr.Button("pos", elem_id="pos-go", elem_classes="ac-hidden")
 
         # ---------------- ④ render
         with gr.Tab("④ เรนเดอร์", id="render") as render_tab:
@@ -1775,7 +1932,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     long_btn = gr.Button("🎞️ เรนเดอร์รวมเป็นคลิปยาว")
                     gr.Markdown("**คลิปยาว** = คลิปที่ติ๊กไว้ต่อกันเป็นไฟล์เดียว `long.mp4` เรียงตามลำดับในวิดีโอต้นฉบับ "
                                 "(ติ๊กไม่ถึง 2 คลิป = รวมทุกคลิป) · ป้ายฮุกขึ้นตอนเริ่มแต่ละคลิป ป้าย CTA ขึ้นครั้งเดียว"
-                                "ตอนท้าย · คลิปสั้นเดิมไม่ถูกแตะ\n\n**ตัดเสียงปาก** = เริ่มแต่ละท่อนตรงที่เสียงพูดเริ่มจริง "
+                                "ตอนท้าย · คลิปสั้นเดิมไม่ถูกแตะ\n\n**เรนเดอร์ซ้ำไม่ทับของเก่า** = ทุกรอบได้ไฟล์ชื่อใหม่ "
+                                "(`clip01.mp4` → `clip01_v2.mp4` → ...) ไฟล์รอบก่อนยังอยู่ครบ เรียงจากเก่าไปใหม่\n\n"
+                                "**ตัดเสียงปาก** = เริ่มแต่ละท่อนตรงที่เสียงพูดเริ่มจริง "
                                 "เสียงจ๊อบแจ๊บ ลมหายใจ และช่วงเงียบก่อนคำแรกจึงหายไป (คลิปสั้นลงเล็กน้อย · "
                                 "ฟังผลได้ที่ปุ่ม ▶ เล่นตามที่ตัด ในแท็บ ②)", elem_classes="pd-foot")
                     render_log = gr.Textbox(label="สถานะ", lines=8, max_lines=16, autoscroll=True)
@@ -1841,7 +2000,7 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     # ---- ② edit
     EDIT_IO = dict(inputs=[state, table, sel_row], outputs=[state, table, sel_row, edit_info])
     table.select(on_select, state, [sel_row, edit_info], show_progress="hidden").then(**tl_sync).then(**tl_push)
-    table.input(autosave, [state, table], state, show_progress="hidden")
+    table.input(autosave, [state, table], [state, table], show_progress="hidden")
     table.change(**tl_sync).then(**tl_push)            # any edit redraws the timeline
     table.change(**mk_sync).then(**mk_push)            # ... and the marks on unsure words
     edit_tab.select(**mk_sync).then(**mk_push)
@@ -1914,6 +2073,15 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
         sfx_dd[_key].input(_play, sfx_dd[_key], sfx_player, show_progress="hidden")
     sfx_upload.upload(upload_sfx, sfx_upload, [sfx_dd[k] for k, _, _ in SFX_EVENTS] + [sfx_msg, sfx_upload])
     demo.load(load_style, None, style_inputs, show_progress="hidden").then(**pv)
+    # dragging on the preview: the page hands over what was dragged where, its position slider follows, and from
+    # there everything goes as if the slider had been moved; the page is told where things are with every preview
+    pos_go.click(set_pos, [pos_cmd, del_ok], [pos, hook_c["pos_pct"], cta_c["pos_pct"]],
+                 js="(c, k) => [window.acDrag || '', k]", show_progress="hidden").then(**pv).then(**keep)
+    preview_vid.change(fn=None, inputs=[pos, size, hook_c["pos_pct"], hook_c["size"], hook_c["enabled"],
+                                        hook_c["duration"], cta_c["pos_pct"], cta_c["size"], cta_c["enabled"]],
+                       outputs=None, show_progress="hidden",
+                       js="(a, b, c, d, e, f, g, h, i) => { window.acPos = {caption: {pos: a, size: b, on: true}, "
+                          "hook: {pos: c, size: d, on: e, dur: f}, cta: {pos: g, size: h, on: i}}; }")
 
     # ---- ④ render
     render_tab.select(refresh_render, [state, table, *style_inputs], [state, render_pick, gallery, files, notes],
@@ -1958,5 +2126,7 @@ if __name__ == "__main__":
     watch.autostart()
     if CFG.get("whisper_preload", True):  # the speech model loads while the page opens, not when an analysis starts
         preload_whisper(CFG["whisper_model"], lambda m: print(f"[AutoClip] {m}", flush=True))
-    demo.queue().launch(inbrowser=not RESTARTED, server_port=7860, css=CSS, head=HEAD,
+    if not RESTARTED:  # after an update the page that is open reloads itself: no second window
+        window.open_when_ready(URL, WINDOW_PROFILE, CFG.get("own_window", True))
+    demo.queue().launch(inbrowser=False, server_port=7860, css=CSS, head=HEAD,
                         allowed_paths=[os.path.join(APP_DIR, "outputs"), os.path.join(APP_DIR, "cache"), SFX_DIR])

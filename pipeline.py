@@ -73,16 +73,18 @@ def render_all(proj, cfg, log=print, progress=None):
     for i, clip in enumerate(proj["clips"]):
         if progress:
             progress(i, total)
-        out = project.clip_file(proj, clip)
+        out = project.new_clip_file(proj, clip)  # a name of its own: earlier renders stay
         try:
             dur = render_clip(proj["src"], clip, ids, out, os.path.join(proj["dir"], f"_work{int(clip['uid']):02d}"),
                               cfg, sfx, log=log, media=media)
         except Exception as e:
             log(f"คลิป {clip.get('uid')} เรนเดอร์ไม่สำเร็จ: {str(e)[:300]}")
+            project.discard(out)
             continue
         with open(out[:-4] + ".txt", "w", encoding="utf-8") as f:
             f.write(project.post_text(clip) + "\n")
-        clip["rendered"] = {"dur": round(dur, 2), "at": time.time(), "sig": sig(clip, style)}
+        clip["rendered"] = {"dur": round(dur, 2), "at": time.time(), "sig": sig(clip, style),
+                            "file": os.path.basename(out)}
         project.save(proj)
         done += 1
     if progress:

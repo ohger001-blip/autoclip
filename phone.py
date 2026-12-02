@@ -411,7 +411,8 @@ def _projects(limit=8):
 
 
 def _clip_path(name, uid):
-    """Rendered file of clip `uid` in project `name` - only ever a clipNN.mp4 inside an AutoClip project."""
+    """Rendered file of clip `uid` in project `name`: its latest render - only ever a clipNN.mp4 or
+    clipNN_vK.mp4 inside an AutoClip project."""
     name = name or ""
     if (not name or name in (".", "..") or _BAD_NAME.search(name) or not str(uid).isdigit()
             or len(str(uid)) > 6):
@@ -419,8 +420,18 @@ def _clip_path(name, uid):
     folder = os.path.join(project.OUT_ROOT, name)
     if os.path.dirname(os.path.abspath(folder)) != os.path.abspath(project.OUT_ROOT):
         return None  # whatever the name looked like, it must be a folder directly inside outputs/
-    path = os.path.join(folder, f"clip{int(uid):02d}.mp4")
-    return path if os.path.isfile(path) and os.path.isfile(os.path.join(folder, project.FILE)) else None
+    if not os.path.isfile(os.path.join(folder, project.FILE)):
+        return None
+    best, top = None, 0
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for fn in names:  # every render is kept (clip07.mp4, clip07_v2.mp4, ...): the phone gets the newest
+        m = re.fullmatch(rf"clip{int(uid):02d}(?:_v(\d+))?\.mp4", fn)
+        if m and int(m.group(1) or 1) > top:
+            best, top = fn, int(m.group(1) or 1)
+    return os.path.join(folder, best) if best else None
 
 
 def _thumb(mp4):

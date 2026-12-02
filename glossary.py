@@ -97,6 +97,20 @@ def fix_products(products, g):
                 p[key] = fix(p[key], g)
 
 
+def count_all(clips, products, word):
+    """Where `word` stands in the work, by kind of text - everything that replacing it changes:
+    {"subs": subtitles, "labels": hook / keywords / CTA, "posts": clip titles and captions, "products": the
+    product list with its post texts}."""
+    n = {"subs": 0, "labels": 0, "posts": 0, "products": 0}
+    for c in clips or []:
+        n["subs"] += sum(str(ph.get("text") or "").count(word) for ph in c.get("phrases", []))
+        n["labels"] += sum(str(t or "").count(word) for t in [c.get("hook_text"), c.get("cta_text"), *c.get("keywords", [])])
+        n["posts"] += sum(str(c.get(k) or "").count(word) for k in ("caption", "title", "post_title"))
+    for p in products or []:
+        n["products"] += sum(str(p.get(k) or "").count(word) for k in ("name", "price", "note", "post", "post_text"))
+    return n
+
+
 def count(clips, word):
     """How many times `word` stands in the texts that fix_clips changes."""
     n = 0

@@ -152,6 +152,7 @@ def plan_clip(clip, by_id, cfg):
             t += e - s
         spans.append({"pi": pi, "out_s": span_s, "out_e": t, "text": ph["text"], "kw": has_kw, "jump": not contiguous,
                       "segs": mapping, "src": (segs[0][0], segs[-1][1]), "media": ph.get("media"),
+                      "on": p.get("on") if p else None, "hush": p.get("hush") if p else None,
                       "words": [w for i, w in enumerate(words) if w["e"] > segs[0][0] and w["s"] < segs[-1][1]
                                 and i not in cut_out]})
         prev_src_end, prev_id = segs[-1][1], (ph["id"] if p is not None else None)
@@ -617,7 +618,46 @@ def _ffmpeg_major():
     return int(m.group(1)) if m else 6
 
 
-PRICE_RE = re.compile(r"\d|ราคา|บาท|ลด|ส่วนลด|โปร|ถูก|%|฿|คุ้ม")
+# The money sound. An amount that is spoken ("5,000 บาท", "ห้าร้อยบาท", "ราคา 990") gets it at the very moment it
+# is said. A phrase that is about price or promotion without naming an amount gets it at its start, as before.
+_NUM_TH = "ศูนย์|หนึ่ง|เอ็ด|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน"
+AMOUNT_RE = re.compile(rf"(?P<a>\d[\d,.]*|(?:{_NUM_TH})+)\s*(?:บาท|฿)|฿\s*(?P<b>\d[\d,.]*)|ราคา\s*(?P<c>\d[\d,.]*)")
+PRICE_RE = re.compile(r"ราคา|ส่วนลด|ลดราคา|โปรโมชั่น|โปรโมชัน|บาท|฿|%|เปอร์เซ็นต์")
+_MONEY_GAP = 1.0  # seconds: two amounts said closer together than this share one sound
+
+
+def amount_times(sp):
+    """When (clip seconds) each amount of money in a phrase is spoken: [(time, the amount as written)].
+
+    sp: a span from plan_clip. The subtitle text is laid over the spoken words letter by letter (as for the
+    subtitle timing); where it no longer follows them, the place in the text decides. Whisper lets a word after
+    a pause begin where the pause begins: a time that falls into a pause (measured from the sound itself, see
+    timeline.pauses) is moved to where the voice sets in again.
+    """
+    flat = " ".join(part.strip() for part in str(sp.get("text") or "").split("|") if part.strip())
+    hits = list(AMOUNT_RE.finditer(flat))
+    if not hits:
+        return []
+    t0, t1 = sp.get("src") or (0.0, 0.0)
+    times, ratio = timing.char_times(sp.get("words") or [], flat, t0, t1) if sp.get("words") else ([], 0.0)
+    total = sum(1 for ch in flat if timing._keep(ch)) or 1
+    out = []
+    for m in hits:
+        start = next(m.start(g) for g in ("a", "b", "c") if m.group(g) is not None)  # where the number begins
+        k = sum(1 for ch in flat[:start] if timing._keep(ch))
+        if times and ratio >= 0.4:
+            src_t = times[min(k, len(times) - 1)]
+            if sp.get("on") and src_t < sp["on"]:      # before the first sound of the phrase
+                src_t = sp["on"]
+            for a, b in sp.get("hush") or ():
+                if a - 0.10 <= src_t < b:              # (0.1 s: no number is spoken in less)
+                    src_t = b
+                    break
+            at = timing.src_to_out(src_t, sp.get("segs") or [], sp["out_e"])
+        else:
+            at = sp["out_s"] + (sp["out_e"] - sp["out_s"]) * k / total
+        out.append((min(max(at, sp["out_s"]), sp["out_e"]), m.group(0)))
+    return out
 
 
 def sfx_events(spans, total, lib, cfg, use_sfx, media_at=()):
@@ -638,10 +678,17 @@ def sfx_events(spans, total, lib, cfg, use_sfx, media_at=()):
             ev.append((path, max(0.0, at), vol * level))
 
     add("sfx_open", "open", 0.0, 0.6)
+    last_money = -9.0
     for sp in spans:
         if sp["pi"] > 0 and sp["jump"]:
             add("sfx_cut", "transition", sp["out_s"] - 0.2, 0.35)
-        if sp["kw"] and sp["out_s"] > 0.5:
+        money = [t for t, _ in amount_times(sp) if t >= 0.3]  # (right at the start the opening sound is enough)
+        if money:  # an amount is spoken here: the sound comes with the amount, wherever in the phrase it is
+            for t in money:
+                if t - last_money >= _MONEY_GAP:
+                    add("sfx_price", "money", t, 0.75)
+                    last_money = t
+        elif sp["kw"] and sp["out_s"] > 0.5:
             if PRICE_RE.search(sp["text"]):
                 add("sfx_price", "money", sp["out_s"], 0.75)
             else:

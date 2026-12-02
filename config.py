@@ -68,6 +68,9 @@ DEFAULTS = {
     "update_repo": "ohger001-blip/autoclip",
     "update_branch": "main",
     "auto_update": True,
+    # Show the program in a window of its own (Microsoft Edge in app mode) instead of a tab of the usual browser,
+    # which gets closed by accident. False = a tab of the default browser, as before
+    "own_window": True,
     # Filler words cut out of the sound even if Claude kept them. เออ / อ่า / อ้า are also real words: those are
     # cut only where the subtitle text no longer has them (see render.find_fillers).
     "fillers": ["เอ่อ", "อ่า", "อืม", "อึม", "เอิ่ม", "อ้า", "เออ"],

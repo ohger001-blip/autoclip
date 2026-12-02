@@ -89,12 +89,31 @@ def _apply_texts(state, df):
             pass
 
 
+def _wiped(state, df):
+    """True when several captions or titles were emptied in one go (a slip of the hand, see project.wiped)."""
+    if not state or df is None:
+        return False
+    by_uid = {int(c["uid"]): c for c in state["clips"]}
+    old, new = [], []
+    for row in df.values.tolist():
+        m = re.match(r"\s*(\d+)\.", str(row[0] if row else ""))
+        clip = by_uid.get(int(m.group(1))) if m else None
+        if clip is not None and len(row) >= 4:
+            old += [posting.title_of(clip), clip.get("caption", "")]
+            new += [row[1], row[2]]
+    return project.wiped(old, new) >= 2
+
+
 def save_texts(state, df):
+    """Outputs: state, the table (only when it has to get its texts back)."""
     try:
+        if _wiped(state, df):
+            gr.Warning("ข้อความหลายช่องถูกล้างพร้อมกัน จึงไม่บันทึกและคืนข้อความเดิมให้แล้ว (ถ้าตั้งใจลบ ให้ลบทีละช่อง)")
+            return state, _rows(state)
         _apply_texts(state, df)
     except Exception:
         pass
-    return state
+    return state, gr.update()
 
 
 def _picked(state, picks):
@@ -331,7 +350,7 @@ def build(state, tabs):
     tab.select(refresh, [state, targets, start],
                [state, pick, texts, history, targets, hint, start, yt_status, fb_status, tt_status],
                show_progress="hidden")
-    texts.input(save_texts, [state, texts], state, show_progress="hidden")
+    texts.input(save_texts, [state, texts], [state, texts], show_progress="hidden")
     when.change(lambda w: (gr.update(visible=w == LATER), gr.update(visible=w == LATER)), when, [start, gap],
                 show_progress="hidden")
     for comp in (when, targets):  # the YouTube visibility choice only matters for an immediate YouTube post

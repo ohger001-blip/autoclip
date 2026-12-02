@@ -89,9 +89,10 @@ def peaks(proj):
 # Whisper times a phrase from well before its first sound (often 0.2-0.8 s). What is in that stretch is what a
 # cut should leave out: the smack of the lips, a breath, or nothing at all. Measured once per work from the
 # loudness curve above (so it costs nothing extra), kept in each transcript phrase as "on".
-ONSETS = 1        # version of the measuring; a work remembers which one its phrases were measured with
+ONSETS = 2        # version of the measuring; a work remembers which one its phrases were measured with
 _RUN, _NEED = 4, 3  # the voice has started where two values in a row are loud enough, and 3 of 4 (80 ms)
 _BACK = 6         # at most this many values (120 ms) of sound that leads straight into the voice are kept
+_PAUSE = 8        # values (160 ms): a shorter dip is a consonant being formed, not a pause
 
 
 def _db(wave):
@@ -169,6 +170,35 @@ def voice_start(db, floor, s, e, anchor=None):
     return (i0 + lead(k)[0]) * STEP
 
 
+def pauses(db, floor, s, e):
+    """The pauses inside the phrase in [s, e]: [(begin, end)] in seconds - at `end` the voice sets in again.
+    The silence before its first sound is one of them; quiet that lasts to the end of the phrase is not.
+
+    Whisper lets a word that follows a pause begin where the pause begins, so a sound meant for that word
+    (render.amount_times) would come in the silence before it; with this it comes with the word.
+    """
+    import numpy as np
+
+    i0, i1 = max(0, int(s / STEP)), min(len(db), int(e / STEP) + 1)
+    if i1 - i0 < 2 * _RUN:
+        return []
+    seg = db[i0:i1]
+    ref = float(np.percentile(seg, 80))                # how loud this phrase is spoken
+    hot = seg >= max(floor + 10.0, ref - 24.0)
+    out, k = [], 0
+    while k < len(seg):
+        if hot[k]:
+            k += 1
+            continue
+        nxt = _sustained(hot, k)                       # a click in the pause is passed over
+        if nxt is None:
+            break
+        if nxt - k >= _PAUSE:
+            out.append((round((i0 + k) * STEP, 2), round((i0 + nxt) * STEP, 2)))
+        k = max(nxt, k + 1)
+    return out
+
+
 def _anchor(p):
     """When the first sound of a transcript phrase is spoken according to Whisper, or None when its first piece
     says too little: Whisper lets the first letter piece of a phrase begin early and end where the voice sets in.
@@ -182,8 +212,9 @@ def _anchor(p):
 
 def ensure_onsets(proj):
     """Measure, once per work, where the voice starts in every transcript phrase: phrase["on"] is set where a cut
-    can begin later than Whisper's phrase start (render.plan_clip uses it). Needs the source video; without it
-    nothing is marked and the next call tries again. Returns True when the phrases were measured now."""
+    can begin later than Whisper's phrase start (render.plan_clip uses it), phrase["hush"] lists its pauses (see
+    pauses). Needs the source video; without it nothing is marked and the next call tries again. Returns True
+    when the phrases were measured now."""
     if proj.get("onsets") == ONSETS or not proj.get("phrases"):
         return False
     wave = peaks(proj)
@@ -195,10 +226,14 @@ def ensure_onsets(proj):
     floor = float(np.percentile(db, 10))
     for p in proj["phrases"]:
         p.pop("on", None)
+        p.pop("hush", None)
         start, end = max(0.0, p["s"] - 0.05), p["e"] + 0.10
         t = voice_start(db, floor, start, end, _anchor(p))
         if t is not None and t - start >= 0.08 and t < end - 0.3:
             p["on"] = round(t, 2)
+        hush = pauses(db, floor, start, end)
+        if hush:
+            p["hush"] = [list(x) for x in hush]
     proj["onsets"] = ONSETS
     return True
 

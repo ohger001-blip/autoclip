@@ -73,7 +73,7 @@ def new_project(src, context, phrases, clips, product="", products=None):
     name = f"{safe_name(stem)}_{time.strftime('%Y%m%d-%H%M%S')}"
     folder = os.path.join(OUT_ROOT, name)
     os.makedirs(folder, exist_ok=True)
-    proj = {"v": 1, "name": name, "dir": folder, "src_name": os.path.basename(src), "context": context or "",
+    proj = {"v": 2, "name": name, "dir": folder, "src_name": os.path.basename(src), "context": context or "",
             "product": product or "", "created": time.time(), "phrases": phrases, "clips": [], "next_uid": 1,
             "media": [], "posts": {}, "products": products or []}
     proj["src"] = _adopt_source(src, folder)
@@ -120,6 +120,11 @@ def load(folder):
     proj.setdefault("posts", {})
     proj.setdefault("products", [])
     ensure_pids(proj)
+    if proj.get("v", 1) < 2:  # saved before v1.22: a keyword like "5,000 บาท" may have been cut at its comma
+        for c in proj.get("clips", []):
+            if c.get("keywords"):
+                c["keywords"] = mend_keywords(c["keywords"])
+        proj["v"] = 2
     proj.setdefault("next_uid", max([c.get("uid", 0) for c in proj.get("clips", [])] + [0]) + 1)
     return proj
 
@@ -253,6 +258,27 @@ def table(proj):
     return data, rows
 
 
+_KW_SEP = re.compile(r"(?<!\d),|,(?!\d{3}(?!\d))")  # a comma, but not the one inside "5,000"
+
+
+def split_keywords(text):
+    """The keyword cell of the table -> keywords. They are separated by commas; the comma of a number
+    ("5,000 บาท") belongs to the number."""
+    return [k.strip() for k in _KW_SEP.split(str(text or "")) if k.strip()]
+
+
+def mend_keywords(keywords):
+    """Keywords that an earlier version cut at the comma of a number ("5", "000 บาท") are put together again."""
+    out = []
+    for k in keywords or []:
+        k = str(k)
+        if out and re.fullmatch(r"\d{1,3}(?:,\d{3})*", out[-1]) and re.match(r"\d{3}(?!\d)", k):
+            out[-1] += "," + k
+        else:
+            out.append(k)
+    return out
+
+
 def clips_from_table(proj, rows, df, strict=True):
     """Clips with the table's edits applied (a copy; the project is not changed).
 
@@ -281,13 +307,13 @@ def clips_from_table(proj, rows, df, strict=True):
         elif kind == "cta":
             c["cta_text"] = text
         elif kind == "keywords":
-            c["keywords"] = [k.strip() for k in text.split(",") if k.strip()]
+            c["keywords"] = split_keywords(text)
         elif kind == "sub" and pi < len(c["phrases"]):
             ph = c["phrases"][pi]
             ph["text"] = text
             cur = phrase_range(ph, ids)
             tm = times[row - 1].strip()
-            if tm != f"{mmss(cur[0])}–{mmss(cur[1])}":
+            if tm and tm != f"{mmss(cur[0])}–{mmss(cur[1])}":  # an emptied time cell leaves the time as it is
                 rng = parse_range(tm)
                 if not rng or rng[1] - rng[0] < 0.2 or rng[1] - rng[0] > 60:
                     if strict:
@@ -306,6 +332,12 @@ def clips_from_table(proj, rows, df, strict=True):
                 else:
                     ph.pop("media", None)
     return clips
+
+
+def wiped(old, new):
+    """How many texts that were there are empty now. Editing empties one cell at a time; several at once is a slip
+    of the hand (a whole row or column selected, then Delete), and callers do not save that."""
+    return sum(1 for o, n in zip(old, new) if str(o or "").strip() and not str("" if n is None else n).strip())
 
 
 def commit(proj, rows, df, strict=False):
@@ -510,14 +542,67 @@ def delete_clip(proj, ci):
     proj["clips"].pop(ci)
 
 
+_RENDER = re.compile(r"^(?:clip(\d+)|long)(?:_v(\d+))?\.mp4$")  # clip03.mp4, clip03_v2.mp4, long.mp4, long_v2.mp4
+
+
 def clip_file(proj, clip):
-    """Absolute path of a clip's rendered MP4 (whether or not it exists yet)."""
-    return os.path.join(proj["dir"], f"clip{int(clip['uid']):02d}.mp4")
+    """Absolute path of a clip's rendered MP4: its latest render (whether or not the file exists yet)."""
+    name = os.path.basename(str((clip.get("rendered") or {}).get("file") or ""))
+    return os.path.join(proj["dir"], name if _RENDER.match(name) else f"clip{int(clip['uid']):02d}.mp4")
 
 
 def long_file(proj):
-    """Absolute path of the long video made of several clips (whether or not it exists yet)."""
-    return os.path.join(proj["dir"], "long.mp4")
+    """Absolute path of the long video made of several clips: the latest one (whether or not it exists yet)."""
+    name = os.path.basename(str((proj.get("long") or {}).get("file") or ""))
+    return os.path.join(proj["dir"], name if _RENDER.match(name) else "long.mp4")
+
+
+def _next_free(folder, base):
+    path, n = os.path.join(folder, base + ".mp4"), 1
+    while os.path.exists(path):
+        n += 1
+        path = os.path.join(folder, f"{base}_v{n}.mp4")
+    return path
+
+
+def new_clip_file(proj, clip):
+    """Where the next render of a clip goes. A render never replaces an earlier one: the first is clip01.mp4,
+    the next clip01_v2.mp4, clip01_v3.mp4 ... - in the folder they sort from old to new."""
+    return _next_free(proj["dir"], f"clip{int(clip['uid']):02d}")
+
+
+def new_long_file(proj):
+    return _next_free(proj["dir"], "long")
+
+
+def discard(path):
+    """Remove what a failed render left behind, so the next render does not skip a version number for it."""
+    for p in (path, path[:-4] + ".txt"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def versions(proj):
+    """Every render kept in the work folder, in the order they were made (oldest first):
+    [{"path", "uid" (None = a long video), "v", "at", "current"}]; "current" marks the render the work uses now."""
+    cur = {os.path.basename(clip_file(proj, c)) for c in proj["clips"] if c.get("rendered")}
+    if proj.get("long"):
+        cur.add(os.path.basename(long_file(proj)))
+    out = []
+    try:
+        names = os.listdir(proj["dir"])
+    except OSError:
+        names = []
+    for fn in names:
+        m = _RENDER.match(fn)
+        if m:
+            path = os.path.join(proj["dir"], fn)
+            out.append({"path": path, "uid": int(m.group(1)) if m.group(1) else None, "v": int(m.group(2) or 1),
+                        "at": os.path.getmtime(path), "current": fn in cur})
+    out.sort(key=lambda r: (r["at"], r["path"]))
+    return out
 
 
 def rendered(proj):
