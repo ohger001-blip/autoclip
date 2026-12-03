@@ -1979,6 +1979,8 @@ footer { display: none !important; }   /* "Use via API", "Built with Gradio": no
 .step-tip .step { background: #f59e0b; color: #111; font-weight: 700; padding: 2px 11px; border-radius: 999px;
   margin-right: 8px; white-space: nowrap; }
 .next-btn { font-size: var(--text-lg) !important; font-weight: 600 !important; height: 100%; white-space: nowrap; }
+/* step 4: the buttons that make the clips, one under the other, and the folder button beside them - each on one line */
+#render-row button { white-space: nowrap; }
 /* the timeline stays at the bottom of the window only while the subtitles are on screen, not over the products */
 #edit-zone { gap: var(--layout-gap, 16px); }
 """
@@ -2283,11 +2285,20 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
             with gr.Row(equal_height=False):
                 with gr.Column(scale=2):
                     render_pick = gr.CheckboxGroup([], value=[], label="คลิปที่จะทำ (ติ๊กคลิปที่ต้องการ)", show_select_all=True)
-                    with gr.Row():
-                        render_btn = gr.Button("▶ ทำคลิปที่เลือก (เรนเดอร์)", variant="primary", size="lg", scale=3)
-                        folder_btn = gr.Button("📂 เปิดโฟลเดอร์งาน", scale=1)
+                    # the two buttons that make clips, one under the other: the short clips, and all of them as one.
+                    # The least widths are what the words need on one line at this size of text (282px and 215px
+                    # with the padding) and a little more: where the two do not fit side by side, the folder
+                    # button goes below, at full width.
+                    with gr.Row(elem_id="render-row"):
+                        with gr.Column(scale=3, min_width=300):
+                            render_btn = gr.Button("▶ ทำคลิปที่เลือก (เรนเดอร์)", variant="primary", size="lg",
+                                                   elem_id="render-btn")
+                            long_btn = gr.Button("🎞️ เรนเดอร์รวมเป็นคลิปยาว", size="lg", elem_id="long-btn")
+                        folder_btn = gr.Button("📂 เปิดโฟลเดอร์งาน", scale=1, min_width=230, elem_id="folder-btn")
+                    gr.Markdown("**คลิปยาว** = คลิปที่ติ๊กไว้ต่อกันเป็นไฟล์เดียว (ติ๊กไม่ถึง 2 คลิป = รวมทุกคลิป) · "
+                                "คลิปสั้นไม่ถูกแตะ", elem_classes="pd-foot", elem_id="long-note")
                     render_log = gr.Textbox(label="สถานะ", lines=8, max_lines=16, autoscroll=True)
-                    with gr.Accordion("ตัวเลือกเพิ่มเติม: เพลงประกอบ · ข้อความ CTA · รวมเป็นคลิปยาว (ไม่ต้องแตะก็ได้)", open=False):
+                    with gr.Accordion("ตัวเลือกเพิ่มเติม: เพลงประกอบ · ข้อความ CTA (ไม่ต้องแตะก็ได้)", open=False):
                         cta_all = gr.Textbox(label="ใช้ CTA นี้กับทุกคลิป (เว้นว่าง = ใช้ตามตาราง)",
                                              placeholder="กดตะกร้าเลย ลดอยู่ตอนนี้")
                         music = gr.File(label="เพลงประกอบ (ไม่ใส่ก็ได้ ใช้เพลงที่มีสิทธิ์ใช้)", file_types=["audio"])
@@ -2296,10 +2307,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                             use_sfx = gr.Checkbox(value=True, label="เสียงเอฟเฟค")
                             zoom = gr.Checkbox(value=True, label="ซูม")
                             mouth = gr.Checkbox(value=bool(CFG.get("trim_mouth", True)), label="ตัดเสียงปาก")
-                        long_btn = gr.Button("🎞️ เรนเดอร์รวมเป็นคลิปยาว")
-                        gr.Markdown("**คลิปยาว** = คลิปที่ติ๊กไว้ต่อกันเป็นไฟล์เดียว `long.mp4` เรียงตามลำดับในวิดีโอต้นฉบับ "
-                                    "(ติ๊กไม่ถึง 2 คลิป = รวมทุกคลิป) · ป้ายฮุกขึ้นตอนเริ่มแต่ละคลิป ป้าย CTA ขึ้นครั้งเดียว"
-                                    "ตอนท้าย · คลิปสั้นเดิมไม่ถูกแตะ\n\n**เรนเดอร์ซ้ำไม่ทับของเก่า** = ทุกรอบได้ไฟล์ชื่อใหม่ "
+                        gr.Markdown("**ในคลิปยาว** (ปุ่ม 🎞️ ใต้ปุ่มสีส้ม) ป้ายฮุกขึ้นตอนเริ่มแต่ละคลิป ป้าย CTA ขึ้นครั้งเดียว"
+                                    "ตอนท้าย เพลงประกอบเล่นต่อเนื่องทั้งคลิป · ได้ไฟล์ `long.mp4`\n\n"
+                                    "**เรนเดอร์ซ้ำไม่ทับของเก่า** = ทุกรอบได้ไฟล์ชื่อใหม่ "
                                     "(`clip01.mp4` → `clip01_v2.mp4` → ...) ไฟล์รอบก่อนยังอยู่ครบ เรียงจากเก่าไปใหม่\n\n"
                                     "**ตัดเสียงปาก** = เริ่มแต่ละท่อนตรงที่เสียงพูดเริ่มจริง "
                                     "เสียงจ๊อบแจ๊บ ลมหายใจ และช่วงเงียบก่อนคำแรกจึงหายไป (คลิปสั้นลงเล็กน้อย · "
