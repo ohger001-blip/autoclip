@@ -98,10 +98,70 @@ def render_all(proj, cfg, log=print, progress=None):
     return done
 
 
-def run(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None):
-    """analyze + render_all. progress(fraction 0..1, text). Returns (project, clips rendered)."""
+SPLIT_BATCH = 5  # products per request when Claude cuts one clip for each (as in tab ②)
+SPLIT_HOW = "เปิดงานนี้บนคอมที่แท็บ ① → เปิดงานเดิม แล้วกด ✂️ ตัดเป็นสินค้าละคลิป ในแท็บ ② ได้"
+
+
+def split_rest(proj, min_s, max_s, cfg, log=print, progress=None):
+    """What the button "ตัดเป็นสินค้าละคลิป" of tab ② does, for work that runs without the screen: when the video
+    shows several products, every product that has no clip yet gets one (Claude cuts them, a few products per
+    request) and the clips join the work.
+
+    Returns (the clips that were added, a sentence for the user when a product is still without a clip - else "").
+    What was cut before a request failed stays in the work."""
+    import highlight
+
     progress = progress or (lambda frac, desc="": None)
-    proj = analyze(src, context, n_clips, min_s, max_s, cfg, log, lambda f, d="": progress(0.55 * f, d))
+    rows = project.product_rows(proj)[0]
+    if len(rows) < 2:
+        return [], ""
+    lacking = {r["pid"] for r in rows if not r["clips"]}
+    todo = [p for p in project.ensure_pids(proj) if p["pid"] in lacking]
+    if not todo:
+        return [], ""
+    if min_s > max_s:
+        min_s, max_s = max_s, min_s
+    g = glossary.load()
+    added, problem = [], ""
+    for i in range(0, len(todo), SPLIT_BATCH):
+        part = todo[i:i + SPLIT_BATCH]
+        progress(i / len(todo), f"Claude กำลังตัดคลิปของสินค้า {i + 1}–{i + len(part)} จาก {len(todo)}")
+        try:
+            clips = highlight.product_clips(proj["phrases"], part, int(min_s), int(max_s), proj.get("context", ""),
+                                            cfg["claude_model"], log, int(cfg.get("caption_syllables", 6)),
+                                            glossary.claude_note(g), plain_under_s=plain_under(cfg),
+                                            every=project.ensure_pids(proj))
+        except Exception as e:
+            problem = (str(e) or type(e).__name__)[:200]
+            log(f"ตัดเป็นสินค้าละคลิปไม่สำเร็จ: {problem}")
+            break
+        glossary.fix_clips(clips, g)
+        added += [project.add_clip(proj, c) for c in clips]
+    if added:
+        project.save(proj)
+        log(f"ตัดเป็นสินค้าละคลิป: เพิ่ม {len(added)} คลิป")
+    left = [r["name"] for r in project.product_rows(proj)[0] if not r["clips"]]
+    if not left:
+        return added, ""
+    why = f"ตัดไม่สำเร็จ: {problem}" if problem else "Claude ไม่ได้ส่งคลิปของสินค้านี้กลับมา"
+    return added, f"สินค้าที่ยังไม่ได้คลิปของตัวเอง: {', '.join(left)} ({why}) → {SPLIT_HOW}"
+
+
+def run(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None, split=False, note=None):
+    """analyze + render_all; with `split`, a video that shows several products gets a clip for each product that has
+    none (split_rest) before the rendering. progress(fraction 0..1, text); note(text) is told what the user should
+    know about the outcome. Returns (project, clips rendered)."""
+    progress = progress or (lambda frac, desc="": None)
+    cut = 0.47 if split else 0.55  # how much of the bar the analysis gets
+    proj = analyze(src, context, n_clips, min_s, max_s, cfg, log, lambda f, d="": progress(cut * f, d))
+    if split:
+        try:
+            told = split_rest(proj, min_s, max_s, cfg, log, lambda f, d="": progress(cut + (0.55 - cut) * f, d))[1]
+        except Exception as e:  # an extra: whatever goes wrong in it, the clips the analysis found are still made
+            told = f"ตัดเป็นสินค้าละคลิปไม่สำเร็จ ({(str(e) or type(e).__name__)[:200]}) → {SPLIT_HOW}"
+            log(told)
+        if told and note:
+            note(told)
     done = render_all(proj, cfg, log,
                       lambda i, total: progress(0.55 + 0.45 * i / max(total, 1),
                                                 f"กำลังเรนเดอร์คลิป {min(i + 1, total)}/{total}"))

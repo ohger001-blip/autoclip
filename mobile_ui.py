@@ -13,19 +13,19 @@ import gradio as gr
 import phone
 import post_guides
 import watch
-from config import load_settings, save_settings
+from config import clip_plan, load_settings, save_settings
 
 TAB = "⑥ มือถือ"
-WATCH_CLIPS = (2, 3, 4, 6, 8)
-WATCH_LENGTHS = [("คลิปละ 15–30 วิ", "short"), ("คลิปละ 20–45 วิ", "mid"), ("คลิปละ 40–90 วิ", "long")]
 INTRO = ("ส่งวิดีโอจากมือถือให้คอมเครื่องนี้ตัดและเรนเดอร์เอง แล้วรับคลิปกลับไปโพสต์ · "
          "**อยู่บ้าน** ใช้หน้ามือถือ (สแกน QR) · **นอกบ้าน** ใช้ Google Drive")
+SPLIT_LABEL = "ถ้าวิดีโอมีหลายสินค้า ตัดเป็นสินค้าละคลิปให้เอง (ใช้ Claude เพิ่ม เหมือนกดปุ่ม ✂️ ในแท็บ ②)"
 SETTINGS_NOTE = """
 งานที่ให้คอม **ตัดและเรนเดอร์เอง** (จากหน้ามือถือหรือ Google Drive) ใช้การตั้งค่าบนคอมเครื่องนี้แบบนี้
 
 - ✅ **ใช้** — สไตล์ทั้งหมดในแท็บ ③ ตามที่ตั้งไว้ล่าสุด (ซับ ป้ายฮุก/CTA เสียงเอฟเฟค) และพจนานุกรมคำเฉพาะในแท็บ ②
-- 📱 **เลือกตอนส่ง** — จำนวนและความยาวคลิป: หน้ามือถือเลือกในหน้านั้น ส่วน Google Drive ตั้งที่แผงทางขวา · ข้อมูลสินค้า: หน้ามือถือพิมพ์ในหน้านั้น ส่วน Google Drive ใช้ชื่อไฟล์วิดีโอ
-- ❌ **ไม่ใช้** — สไลเดอร์จำนวน/ความยาวในแท็บ ① และตัวเลือกในแท็บ ④ (ไม่มีเพลงประกอบ ไม่มี "CTA เดียวกันทุกคลิป" ส่วนซับ เสียงเอฟเฟค และซูม เปิดเสมอ)
+- ☁️ **Google Drive** — จำนวนและความยาวคลิปใช้ค่าที่ตั้งไว้ล่าสุดในแท็บ ① (กล่อง "ตั้งค่าเพิ่มเติม") · ถ้าวิดีโอมีหลายสินค้าและติ๊ก "ตัดเป็นสินค้าละคลิปให้เอง" ที่แผงทางขวา สินค้าที่ยังไม่มีคลิปจะได้คลิปของตัวเอง เหมือนกดปุ่ม ✂️ ในแท็บ ② · ข้อมูลสินค้าใช้ชื่อไฟล์วิดีโอ
+- 📱 **หน้ามือถือ** — จำนวนคลิป ความยาวคลิป และข้อมูลสินค้า เลือกและพิมพ์ในหน้ามือถือตอนส่ง
+- ❌ **ไม่ใช้** — ตัวเลือกในแท็บ ④ (ไม่มีเพลงประกอบ ไม่มี "CTA เดียวกันทุกคลิป" ส่วนซับ เสียงเอฟเฟค และซูม เปิดเสมอ)
 - ⏭️ **ข้าม** — ขั้นตรวจและแก้ซับในแท็บ ② และการโพสต์ในแท็บ ⑤ (ได้ไฟล์คลิปกับแคปชันกลับไป)
 
 อยากตรวจหรือแก้ทีหลัง: ทุกงานถูกบันทึกเป็นงานปกติ เปิดได้ที่แท็บ ① → **เปิดงานเดิม** แล้วแก้และเรนเดอร์ใหม่ได้
@@ -78,12 +78,17 @@ def phone_new_link(confirmed):
 
 # ---------------------------------------------------------------- watched folder (Google Drive, anywhere)
 def _watch_options():
-    """(folder, clips, length, keep awake) as saved, made safe for the controls."""
+    """(folder, one clip per product, keep awake) as saved, made safe for the controls."""
     cfg = load_settings()
-    clips = cfg.get("watch_clips", 4)
-    length = cfg.get("watch_length", "mid")
-    return (cfg.get("watch_folder", ""), clips if clips in WATCH_CLIPS else 4,
-            length if length in phone.LENGTHS else "mid", bool(cfg.get("watch_awake", True)))
+    return cfg.get("watch_folder", ""), bool(cfg.get("watch_split", True)), bool(cfg.get("watch_awake", True))
+
+
+def uses_md():
+    """The line of the panel that says how a video from the folder is cut: with the values of tab ①, as they are
+    saved right now."""
+    n, lo, hi = clip_plan(load_settings())
+    return (f"✂️ วิดีโอที่เข้ามาจะถูกตัดตามค่าในแท็บ ① ตอนนี้คือ **{n} คลิป ยาว {lo}–{hi} วินาที** "
+            "(เปลี่ยนได้ที่แท็บ ① ในกล่อง “ตั้งค่าเพิ่มเติม”)")
 
 
 def watch_view():
@@ -102,11 +107,11 @@ def watch_find():
     return found[0]
 
 
-def watch_save(clips, length, awake):
-    save_settings({"watch_clips": int(clips), "watch_length": length, "watch_awake": bool(awake)})
+def watch_save(split, awake):
+    save_settings({"watch_split": bool(split), "watch_awake": bool(awake)})
 
 
-def watch_start(folder, clips, length, awake, asked):
+def watch_start(folder, split, awake, asked):
     try:
         path = watch.check(folder)
     except ValueError as e:
@@ -117,7 +122,7 @@ def watch_start(folder, clips, length, awake, asked):
                    f"ตามจำนวน) แล้วย้ายไฟล์ไปไว้ใน \"{watch.ORIG_DIR}\" · ถ้าตั้งใจแบบนั้นให้กดเริ่มอีกครั้ง "
                    "ถ้าไม่ ให้เลือกโฟลเดอร์ว่างแทน", duration=None)
         return (*watch_view(), path, path)
-    watch_save(clips, length, awake)
+    watch_save(split, awake)
     try:
         path = watch.start(path)
     except ValueError as e:
@@ -139,7 +144,8 @@ def jobs_md():
         text = {"queued": "รอคิว",
                 "saved": "รอให้เปิดเอง → แท็บ ① หัวข้อ \"วิดีโอที่ส่งมาจากมือถือ\"",
                 "working": f"⏳ {j['status'] or 'กำลังทำ…'} · {j['progress'] * 100:.0f}%",
-                "done": f"✅ เสร็จ {j['clips']} คลิป → งาน `{j['project']}`",
+                "done": f"✅ เสร็จ {j['clips']} คลิป → งาน `{j['project']}`"
+                        + "".join(f" · ⚠️ {str(t)[:260]}" for t in (j.get("notes") or [])[:2]),
                 "error": "❌ ไม่สำเร็จ: " + str(j["status"])[:200]}[j["state"]]
         way = "☁️" if j.get("origin") == "drive" else "📱"
         lines.append(f"- {time.strftime('%H:%M', time.localtime(j['at']))} {way} **{j['name']}** — {text}")
@@ -149,8 +155,9 @@ def jobs_md():
 
 
 def live():
-    """What the timer refreshes: the folder's status with its buttons, and the list of jobs."""
-    return (*watch_view(), jobs_md())
+    """What the timer refreshes: the folder's status with its buttons, the list of jobs, and the line that says
+    how a video from the folder is cut (tab ① may have been set differently meanwhile)."""
+    return (*watch_view(), jobs_md(), uses_md())
 
 
 def entered():
@@ -166,7 +173,7 @@ def tick_only_here(evt: gr.SelectData):
 # ---------------------------------------------------------------- UI
 def build(tabs):
     """Create the tab inside the current gr.Tabs() `tabs`. Returns what app.py needs for the page-load event."""
-    w_folder, w_clips, w_length, w_awake = _watch_options()
+    w_folder, w_split, w_awake = _watch_options()
     with gr.Tab(TAB, id="mobile") as tab:
         gr.Markdown(INTRO)
         with gr.Row(equal_height=False):
@@ -192,10 +199,8 @@ def build(tabs):
                     watch_folder = gr.Textbox(value=w_folder, max_lines=1, elem_id="watch-folder",
                                               label="โฟลเดอร์ที่ให้โปรแกรมเฝ้า (อยู่ใน Google Drive บนคอมเครื่องนี้)",
                                               placeholder="เช่น G:\\My Drive\\AutoClip")
-                    with gr.Row():
-                        watch_clips = gr.Dropdown([(f"{n} คลิป", n) for n in WATCH_CLIPS], value=w_clips,
-                                                  label="ตัดวิดีโอละ", min_width=110)
-                        watch_length = gr.Dropdown(WATCH_LENGTHS, value=w_length, label="ความยาว", min_width=150)
+                    watch_uses = gr.Markdown(uses_md(), elem_id="watch-uses")
+                    watch_split = gr.Checkbox(w_split, label=SPLIT_LABEL, elem_id="watch-split")
                     watch_awake = gr.Checkbox(w_awake, label="กันคอมเข้าโหมดสลีปเองระหว่างเฝ้า (จอดับได้ตามปกติ)")
                     with gr.Row():
                         watch_find_btn = gr.Button("ค้นหา Google Drive ในเครื่องนี้", scale=3, min_width=300)
@@ -215,13 +220,13 @@ def build(tabs):
 
     watch_outs = [watch_box, watch_on_btn, watch_off_btn]
     watch_find_btn.click(watch_find, None, watch_folder)
-    watch_on_btn.click(watch_start, [watch_folder, watch_clips, watch_length, watch_awake, watch_asked],
+    watch_on_btn.click(watch_start, [watch_folder, watch_split, watch_awake, watch_asked],
                        watch_outs + [watch_folder, watch_asked])
     watch_off_btn.click(watch_stop, None, watch_outs)
-    for comp in (watch_clips, watch_length, watch_awake):
-        comp.input(watch_save, [watch_clips, watch_length, watch_awake], None, show_progress="hidden")
+    for comp in (watch_split, watch_awake):
+        comp.input(watch_save, [watch_split, watch_awake], None, show_progress="hidden")
 
-    live_outs = watch_outs + [jobs_box]
+    live_outs = watch_outs + [jobs_box, watch_uses]
     timer.tick(live, None, live_outs, show_progress="hidden")
     tab.select(entered, None, phone_outs + live_outs + [timer], show_progress="hidden")
     tabs.select(tick_only_here, None, timer, show_progress="hidden")
@@ -229,5 +234,5 @@ def build(tabs):
     def on_load():
         return (*phone_view(), *live(), *_watch_options())
 
-    load_outs = phone_outs + live_outs + [watch_folder, watch_clips, watch_length, watch_awake]
+    load_outs = phone_outs + live_outs + [watch_folder, watch_split, watch_awake]
     return types.SimpleNamespace(tab=tab, on_load=on_load, load_outs=load_outs)

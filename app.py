@@ -30,6 +30,7 @@ if __name__ == "__main__":
 # uploads land next to the app (same drive as outputs/), so a project can keep its video without a second copy
 os.environ.setdefault("GRADIO_TEMP_DIR", os.path.join(APP_DIR, "cache", "uploads"))
 
+import math  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
 import time  # noqa: E402
@@ -51,8 +52,9 @@ import sfx as sfxlib  # noqa: E402
 import shots  # noqa: E402
 import stock  # noqa: E402
 import view  # noqa: E402
-from config import (FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, delete_profile,  # noqa: E402
-                    load_profiles, plain_under, save_profile, save_settings)
+from config import (CLIP_COUNT, CLIP_MAX_S, CLIP_MIN_S, FONTS, LABEL_KEYS, LABEL_TEMPLATES,  # noqa: E402
+                    STYLE_KEYS, TEMPLATES, clip_plan, delete_profile, load_profiles, plain_under, save_profile,
+                    save_settings)
 from highlight import pick_shots, product_clips, propose_hooks, select_clips  # noqa: E402
 from pipeline import sig as _sig  # noqa: E402
 from render import preview_clip, render_clip, render_long, smart_split  # noqa: E402
@@ -418,6 +420,45 @@ def _plain_s():
 # the rule in words, under the sliders for the length of a clip in tab ① ({s} = the seconds)
 PLAIN_NOTE = ("**สินค้าที่พูดถึงไม่ถึง {s} วินาที ไม่ตัดไฮไลท์** → คลิปของสินค้านั้นคือทุกประโยคที่พูดถึงมัน "
               "เรียงตามที่พูดจริง ไม่สลับประโยค · ความยาวข้างบนใช้กับสินค้าที่พูดถึง {s} วินาทีขึ้นไป")
+# under the same sliders: what is set there stays, and it is not only for this page. It also says what the program
+# itself starts with, because a value that is kept no longer comes back on its own
+PLAN_NOTE = ("โปรแกรม**จำค่าชุดนี้ไว้ให้** เปิดครั้งต่อไปไม่ต้องตั้งใหม่ (ค่าตั้งต้นของโปรแกรมคือ {} คลิป ยาว {}–{} วินาที) · "
+             "วิดีโอที่ส่งเข้ามาทาง **Google Drive** (แท็บ ⑥) ก็ตัดด้วยค่าชุดนี้").format(*clip_plan({}))
+
+
+# in the browser, before the three values go to keep_plan: each inside the limits of its slider, an emptied box as
+# its lowest value (which is what the slider itself shows once the box is left). A number that is being typed is
+# outside the limits half of the time - "3" on the way to "30" - and a slider refuses such a value, and an empty
+# one, with an error
+PLAN_FIT_JS = ("(n, lo, hi) => { const fit = (v, a, b) => "
+               "Math.min(Math.max(typeof v === 'number' && isFinite(v) ? v : a, a), b); "
+               "return [fit(n, %d, %d), fit(lo, %d, %d), fit(hi, %d, %d)]; }" % (*CLIP_COUNT, *CLIP_MIN_S, *CLIP_MAX_S))
+
+
+def plan_label(n, lo, hi):
+    """The heading of the box with those sliders: it says what is set, so nobody has to open the box to know."""
+    return f"ตั้งค่าเพิ่มเติม · ตอนนี้: {n} คลิป ยาว {lo}–{hi} วินาที (ไม่ต้องแตะก็ได้)"
+
+
+def keep_plan(n, lo, hi):
+    """Tab ①: the number of clips and their length are kept as soon as they are set - the next start shows them
+    again, and a video that comes in through the watched folder is cut with them. Returns the heading of the box."""
+    vals = {k: v for k, v in zip(("clip_count", "clip_min_s", "clip_max_s"), (n, lo, hi))  # what is no number
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}  # is left as saved
+    try:
+        if vals:
+            save_settings(vals)
+            CFG.update(vals)
+    except Exception as e:
+        print(f"[AutoClip] บันทึกจำนวนและความยาวคลิปไม่ได้: {str(e)[:200]}")
+    return gr.update(label=plan_label(*clip_plan(load_settings())))
+
+
+def load_plan():
+    """The number of clips and their length as last saved -> the sliders of tab ① and the heading of their box
+    (a reloaded page must not show older values than the file holds)."""
+    n, lo, hi = clip_plan(load_settings())
+    return gr.update(value=n), gr.update(value=lo), gr.update(value=hi), gr.update(label=plan_label(n, lo, hi))
 
 
 def _product(state, pid):
@@ -2051,13 +2092,15 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                     context = gr.Textbox(label="ข้อมูลสินค้า — ไม่ใส่ก็ได้ (ช่วยให้ซับและการเลือกท่อนแม่นขึ้น)", lines=2,
                                          placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee")
                     analyze_btn = gr.Button("▶ เริ่มวิเคราะห์วิดีโอ", variant="primary", size="lg")
-                    with gr.Accordion("ตั้งค่าเพิ่มเติม: จำนวนคลิป และความยาวของคลิป (ไม่ต้องแตะก็ได้)", open=False):
-                        n_clips = gr.Slider(1, 12, value=1, step=1, label="จำนวนคลิป",
+                    _n0, _lo0, _hi0 = clip_plan(CFG)  # as set last: the program keeps them (keep_plan)
+                    with gr.Accordion(plan_label(_n0, _lo0, _hi0), open=False, elem_id="plan-box") as plan_box:
+                        n_clips = gr.Slider(*CLIP_COUNT, value=_n0, step=1, label="จำนวนคลิป",
                                             info="ถ่ายหลายสินค้าในคลิปเดียว: ปล่อยไว้ที่ 1 ได้ ถ้าระบบพบหลายสินค้า "
                                                  "จะให้เลือกในแท็บ ② ว่าจะซอยเป็นสินค้าละคลิปไหม")
                         with gr.Row():
-                            min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
-                            max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
+                            min_s = gr.Slider(*CLIP_MIN_S, value=_lo0, step=5, label="ยาวอย่างน้อย (วิ)")
+                            max_s = gr.Slider(*CLIP_MAX_S, value=_hi0, step=5, label="ยาวไม่เกิน (วิ)")
+                        gr.Markdown(PLAN_NOTE, elem_classes="pd-foot", elem_id="plan-note")
                         if _plain_s():
                             gr.Markdown(PLAIN_NOTE.format(s=f"{_plain_s():g}"), elem_classes="pd-foot",
                                         elem_id="plain-rule")
@@ -2401,6 +2444,13 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     del_btn.click(delete_project_ui, [proj_dd, del_ok, state], [proj_dd, state, table, logbox],
                   js="(d, c, s) => [d, !!d && confirm('ลบงานนี้ถาวร รวมวิดีโอและคลิปที่เรนเดอร์ไว้ในงานนี้?'), s]"
                   ).then(**pd_sync)
+    # the number of clips and their length: kept as soon as one of them is set, and shown as saved on a (re)load.
+    # "change" and not "input": the ↺ arrow of a slider, and the slider pulling a typed number back inside its limits
+    # when the box is left, change the value without an "input" - and what the page shows must be what is kept
+    for _c in (n_clips, min_s, max_s):
+        _c.change(keep_plan, [n_clips, min_s, max_s], plan_box, js=PLAN_FIT_JS, show_progress="hidden",
+                  trigger_mode="always_last")
+    demo.load(load_plan, None, [n_clips, min_s, max_s, plan_box], show_progress="hidden")
     demo.load(refresh_projects, None, proj_dd)
     proj_dd.focus(refresh_projects, None, proj_dd, show_progress="hidden")  # picks up work sent in from a phone
     inbox_list = dict(fn=lambda: gr.update(choices=phone.inbox()), inputs=None, outputs=inbox_dd,

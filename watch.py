@@ -9,6 +9,10 @@ clips travel back through the same folder. Nothing here talks to Google - the sy
     <folder>/ต้นฉบับที่ทำแล้ว/           the videos, moved here once they have been dealt with
 
 What is still in the top of the folder is still to do; a video is dealt with once. Moving one back makes it go again.
+
+How a video is cut is set in tab ①: the number of clips and their length are the ones kept there (config.clip_plan),
+read when the video is taken in. With the setting "watch_split" a video that shows several products also gets a
+clip for every product that has none, as the button "ตัดเป็นสินค้าละคลิป" of tab ② does.
 """
 import collections
 import json
@@ -23,12 +27,13 @@ import traceback
 
 import phone
 import project
-from config import APP_DIR, load_settings, save_settings
+from config import APP_DIR, clip_plan, load_settings, save_settings
 
 DONE_DIR = "คลิปที่เสร็จแล้ว"
 ORIG_DIR = "ต้นฉบับที่ทำแล้ว"
 WORKING = "กำลังทำ.txt"
 FAILED = "ไม่สำเร็จ.txt"
+NOTE = "หมายเหตุ.txt"   # the clips are there, and there is something to know about them
 SUBFOLDER = "AutoClip"
 MY_DRIVE = ("My Drive", "ไดรฟ์ของฉัน")  # Drive for desktop names this folder in the language of Windows
 SCAN_EVERY = 20.0   # seconds between looks at the folder
@@ -41,7 +46,7 @@ _state = {"thread": None, "stop": None, "folder": "", "scanned": 0.0, "problem":
 _lock = threading.RLock()
 _seen = {}      # path -> (size, mtime, unchanged since)
 _active = {}    # key -> job: taken in this session and not finished
-_pending = []   # outcomes that could not be put into the folder yet: (path, result folder, project, error)
+_pending = []   # outcomes that could not be put into the folder yet: (path, result folder, project, error, notes)
 _unready = {}   # key -> times the file turned out to be still changing while it was read
 _book = {}      # key -> {"size", "mtime", "tries", "state", "res"}: this computer's notes, kept in STATE_FILE
 _events = collections.deque(maxlen=6)
@@ -276,8 +281,9 @@ def _put_away(path):
     return True
 
 
-def _finish(path, res, proj, err):
-    """Put the outcome of one video into its result folder, then move the video out of the way.
+def _finish(path, res, proj, err, notes=()):
+    """Put the outcome of one video into its result folder, then move the video out of the way. `notes`: what the
+    user should know about clips that did get made (it goes into a text file beside them).
 
     Raises OSError while the folder is out of reach (nothing is lost: it is tried again at the next look)."""
     name = os.path.basename(path)
@@ -286,6 +292,13 @@ def _finish(path, res, proj, err):
         n = _deliver(res, proj, os.path.splitext(name)[0])
         _drop(os.path.join(res, FAILED))
         text = f"✅ {name} → {n} คลิป"
+        if notes:
+            _write(os.path.join(res, NOTE),
+                   f"AutoClip ทำวิดีโอ \"{name}\" ได้ {n} คลิป ({time.strftime('%d/%m/%Y %H:%M')}) "
+                   "แต่มีเรื่องที่ควรรู้\n\n" + "\n".join(f"- {t}" for t in notes))
+            text += f" · มีหมายเหตุ (ไฟล์ {NOTE})"
+        else:
+            _drop(os.path.join(res, NOTE))
     else:
         reason = _reason(err)
         _write(os.path.join(res, FAILED),
@@ -321,7 +334,7 @@ def _started(key):
             _save_book()
 
 
-def _ended(path, res, proj, err):
+def _ended(path, res, proj, err, notes=()):
     if isinstance(err, phone.NotReady):  # it was still arriving after all: leave it where it is, look again later
         key = _key(path)
         with _lock:
@@ -334,11 +347,12 @@ def _ended(path, res, proj, err):
             _log(f"{os.path.basename(path)} ยังมาไม่ครบ จะดูใหม่อีกครั้ง")
             return
         err = RuntimeError("ไฟล์นี้เปลี่ยนอยู่ตลอดจนอ่านให้ครบไม่ได้ (แอปซิงก์ยังส่งไม่เสร็จ หรือมีโปรแกรมอื่นกำลังเขียนไฟล์)")
+    notes = tuple(notes or ())
     try:
-        _finish(path, res, proj, err)
+        _finish(path, res, proj, err, notes)
     except OSError as e:
         with _lock:
-            _pending.append((path, res, proj, err))
+            _pending.append((path, res, proj, err, notes))
         _event(f"ยังส่งผลของ {os.path.basename(path)} กลับเข้าโฟลเดอร์ไม่ได้ ({e.strerror or e}) จะลองใหม่เอง")
     except Exception as e:  # a fault of ours while putting the result back: say so in the folder, do not hang
         _log(traceback.format_exc()[-1500:])
@@ -394,12 +408,13 @@ def _take(folder, path, size, mtime, entry, cfg):
            f"AutoClip รับวิดีโอ \"{name}\" แล้ว ({time.strftime('%d/%m/%Y %H:%M')}) กำลังตัดและเรนเดอร์ให้\n"
            "พอเสร็จ ไฟล์นี้จะหายไป แล้วมีคลิปกับแคปชันขึ้นมาในโฟลเดอร์นี้แทน")
     local = os.path.join(phone.UPLOAD_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}", name)
+    n, lo, hi = clip_plan(cfg)  # as set in tab ① at this moment
+    split = bool(cfg.get("watch_split", True))
     _active[key] = phone.enqueue(
-        name, local, _context(path), cfg.get("watch_clips", 4), cfg.get("watch_length", "mid"), True, fetch=path,
-        origin="drive",
+        name, local, _context(path), n, auto=True, fetch=path, origin="drive", span=(lo, hi), split=split,
         on_start=lambda job, k=key: _started(k),
-        on_done=lambda job, proj, err, p=path, r=res: _ended(p, r, proj, err))
-    _log(f"รับ {name} เข้าคิว")
+        on_done=lambda job, proj, err, p=path, r=res: _ended(p, r, proj, err, job.get("notes")))
+    _log(f"รับ {name} เข้าคิว ({n} คลิป ยาว {lo}–{hi} วินาที" + (" · หลายสินค้า = สินค้าละคลิป)" if split else ")"))
 
 
 def scan(folder):

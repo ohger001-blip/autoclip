@@ -46,8 +46,13 @@ DEFAULTS = {
     "cta_text_color": "#FFFFFF", "cta_box_color": "#EE2A2A", "cta_highlight_color": "#FFE500",
     "cta_outline_width": 6, "cta_opacity": 100, "cta_keyword_fx": "none",
     "cta_pos_pct": 40, "cta_duration": 3.0,
-    # Hot folder (e.g. one synced with Google Drive): videos dropped there are cut and rendered on their own
-    "watch_folder": "", "watch_on": False, "watch_clips": 4, "watch_length": "mid", "watch_awake": True,
+    # Tab ①: how many clips an analysis asks for and how long a clip may be. Kept as set last, so the next start
+    # shows them again - and a video that comes in through the watched folder is cut with them (see clip_plan)
+    "clip_count": 1, "clip_min_s": 20, "clip_max_s": 45,
+    # Hot folder (e.g. one synced with Google Drive): videos dropped there are cut and rendered on their own, with
+    # the number and the length of the clips of tab ①. watch_split: a video that shows several products - every
+    # product that has no clip yet gets one, as the button "ตัดเป็นสินค้าละคลิป" of tab ② does
+    "watch_folder": "", "watch_on": False, "watch_awake": True, "watch_split": True,
     # Inserts: product pictures / B-roll shown over the talking head on chosen subtitle rows (the voice goes on)
     "media_mode": "full",        # full = cut to the picture | card = floating card, the speaker stays visible
     "media_fit": "auto",         # full screen: auto | cover (crop to fill) | contain (whole picture on a blurred copy)
@@ -128,6 +133,31 @@ def plain_under(cfg):
     except (TypeError, ValueError):
         return 0.0
     return v if math.isfinite(v) and v > 0 else 0.0
+
+
+# The sliders of tab ①: (lowest, highest) number of clips, shortest clip and longest clip in seconds
+CLIP_COUNT = (1, 12)
+CLIP_MIN_S = (10, 90)
+CLIP_MAX_S = (15, 120)
+
+
+def clip_plan(cfg):
+    """(clips, shortest, longest): how many clips an analysis asks for and how long they may be, as set in tab ①.
+    Whole numbers inside the limits of its sliders, the shorter length first; a setting that is no usable number
+    counts as its default."""
+    import math
+
+    def num(key, lo, hi):
+        try:
+            v = float(cfg.get(key))
+            if not math.isfinite(v):
+                raise ValueError
+        except (TypeError, ValueError):
+            v = DEFAULTS[key]
+        return int(min(max(round(v), lo), hi))
+
+    lo, hi = sorted((num("clip_min_s", *CLIP_MIN_S), num("clip_max_s", *CLIP_MAX_S)))
+    return num("clip_count", *CLIP_COUNT), lo, hi
 
 
 def load_settings():

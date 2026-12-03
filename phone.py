@@ -236,25 +236,29 @@ def add_job(upload_id, context="", clips=4, length="mid", auto=True):
     up = _uploads.get(upload_id)
     if not up or not up["file"]:
         raise Refused("ไฟล์ยังส่งไม่ครบ", 409)
-    job = enqueue(up["name"], up["file"], context, clips, length, auto)
+    job = enqueue(up["name"], up["file"], context, min(int(clips or 4), 8), length, auto)  # the page offers up to 8
     _uploads.pop(upload_id, None)
     return job
 
 
 def enqueue(name, path, context="", clips=4, length="mid", auto=True, fetch=None, on_start=None, on_done=None,
-            origin="phone"):
+            origin="phone", span=None, split=False):
     """Add a video to the work queue (one is cut at a time). Returns the job.
 
     fetch:    a file to copy to `path` first (a video waiting in a synced folder);
     on_start: called as on_start(job) when its turn comes;
     on_done:  called as on_done(job, project or None, error or None) when the job has ended;
-    origin:   where it came from - "phone" (the phone page) or "drive" (the watched folder).
+    origin:   where it came from - "phone" (the phone page) or "drive" (the watched folder);
+    span:     (shortest, longest) clip in seconds, instead of one of the LENGTHS;
+    split:    a video that shows several products - each product that has no clip yet gets one (pipeline.run).
+    job["notes"] collects what the user should know about the outcome.
     """
-    lo, hi = LENGTHS.get(length, LENGTHS["mid"])
+    lo, hi = span or LENGTHS.get(length, LENGTHS["mid"])
     job = {"id": secrets.token_hex(4), "name": name, "path": path, "context": str(context or "")[:600],
-           "n": min(max(int(clips or 4), 1), 8), "min": lo, "max": hi, "auto": bool(auto), "at": time.time(),
+           "n": min(max(int(clips or 4), 1), 12), "min": lo, "max": hi, "auto": bool(auto), "at": time.time(),
            "state": "queued" if auto else "saved", "status": "", "progress": 0.0, "project": None, "clips": 0,
-           "fetch": fetch, "on_start": on_start, "on_done": on_done, "origin": origin}
+           "fetch": fetch, "on_start": on_start, "on_done": on_done, "origin": origin, "split": bool(split),
+           "notes": []}
     _jobs.append(job)
     del _jobs[:-20]
     if auto:
@@ -331,7 +335,8 @@ def _run(job):
         if job.get("fetch"):
             _fetch(job)
         proj, done = pipeline.run(job["path"], job["context"], job["n"], job["min"], job["max"],
-                                  load_settings(), log, progress)
+                                  load_settings(), log, progress, split=job.get("split", False),
+                                  note=job["notes"].append)
         job.update(state="done", progress=1.0, clips=done, project=proj["name"], status="")
         log(f"เสร็จ {done} คลิป → {proj['dir']}")
         if os.path.abspath(proj["src"]) != os.path.abspath(job["path"]):
