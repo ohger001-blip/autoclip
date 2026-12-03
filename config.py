@@ -49,10 +49,13 @@ DEFAULTS = {
     # Tab ①: how many clips an analysis asks for and how long a clip may be. Kept as set last, so the next start
     # shows them again - and a video that comes in through the watched folder is cut with them (see clip_plan)
     "clip_count": 1, "clip_min_s": 20, "clip_max_s": 45,
-    # Hot folder (e.g. one synced with Google Drive): videos dropped there are cut and rendered on their own, with
-    # the number and the length of the clips of tab ①. watch_split: a video that shows several products - every
-    # product that has no clip yet gets one, as the button "ตัดเป็นสินค้าละคลิป" of tab ② does
-    "watch_folder": "", "watch_on": False, "watch_awake": True, "watch_split": True,
+    # Tab ①, the tick box beside them: a video that shows several products gets a clip for every product, without
+    # anybody asking for it in tab ② (and so does a video from the watched folder). None = not chosen yet, which
+    # counts as yes - see split_wanted
+    "clip_split": None,
+    # Hot folder (e.g. one synced with Google Drive): videos dropped there are cut and rendered on their own, the
+    # way tab ① is set (clip_plan, split_wanted)
+    "watch_folder": "", "watch_on": False, "watch_awake": True,
     # Inserts: product pictures / B-roll shown over the talking head on chosen subtitle rows (the voice goes on)
     "media_mode": "full",        # full = cut to the picture | card = floating card, the speaker stays visible
     "media_fit": "auto",         # full screen: auto | cover (crop to fill) | contain (whole picture on a blurred copy)
@@ -158,6 +161,29 @@ def clip_plan(cfg):
 
     lo, hi = sorted((num("clip_min_s", *CLIP_MIN_S), num("clip_max_s", *CLIP_MAX_S)))
     return num("clip_count", *CLIP_COUNT), lo, hi
+
+
+def split_wanted(cfg):
+    """Does a video that shows several products get a clip for every product by itself? The tick box of tab ①
+    ("clip_split"); a video from the watched folder follows it too. Where it was never set, what v1.26.0's tick box
+    for the folder alone said ("watch_split") stands - and without that, yes."""
+    v = cfg.get("clip_split")
+    if v is None:
+        v = cfg.get("watch_split", True)
+    return bool(v)
+
+
+def plan_words(cfg, short=False):
+    """How a video is cut, in a few words for the screen: the line in tab ⑥ and - `short`, the seconds abbreviated,
+    so that it stays on one line in a column of a 1366px window - the heading of the box in tab ①."""
+    n, lo, hi = clip_plan(cfg)
+    span = f"ยาว {lo}–{hi} {'วิ' if short else 'วินาที'}"
+    if not split_wanted(cfg):
+        return f"{n} คลิป {span}"
+    # a clip for every product: the number of clips then counts for a video that shows one product only - and
+    # with 1 it says nothing new (one product, one clip)
+    one = f" (วิดีโอสินค้าเดียว {n} คลิป)" if n > 1 else ""
+    return f"สินค้าละคลิป{one} {span}"
 
 
 def load_settings():

@@ -11,8 +11,8 @@ clips travel back through the same folder. Nothing here talks to Google - the sy
 What is still in the top of the folder is still to do; a video is dealt with once. Moving one back makes it go again.
 
 How a video is cut is set in tab ①: the number of clips and their length are the ones kept there (config.clip_plan),
-read when the video is taken in. With the setting "watch_split" a video that shows several products also gets a
-clip for every product that has none, as the button "ตัดเป็นสินค้าละคลิป" of tab ② does.
+and so is whether a video that shows several products gets a clip for every product (config.split_wanted) - read
+when the video is taken in.
 """
 import collections
 import json
@@ -27,7 +27,7 @@ import traceback
 
 import phone
 import project
-from config import APP_DIR, clip_plan, load_settings, save_settings
+from config import APP_DIR, clip_plan, load_settings, save_settings, split_wanted
 
 DONE_DIR = "คลิปที่เสร็จแล้ว"
 ORIG_DIR = "ต้นฉบับที่ทำแล้ว"
@@ -409,7 +409,7 @@ def _take(folder, path, size, mtime, entry, cfg):
            "พอเสร็จ ไฟล์นี้จะหายไป แล้วมีคลิปกับแคปชันขึ้นมาในโฟลเดอร์นี้แทน")
     local = os.path.join(phone.UPLOAD_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}", name)
     n, lo, hi = clip_plan(cfg)  # as set in tab ① at this moment
-    split = bool(cfg.get("watch_split", True))
+    split = split_wanted(cfg)
     _active[key] = phone.enqueue(
         name, local, _context(path), n, auto=True, fetch=path, origin="drive", span=(lo, hi), split=split,
         on_start=lambda job, k=key: _started(k),

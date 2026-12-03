@@ -53,9 +53,10 @@ import shots  # noqa: E402
 import stock  # noqa: E402
 import view  # noqa: E402
 from config import (CLIP_COUNT, CLIP_MAX_S, CLIP_MIN_S, FONTS, LABEL_KEYS, LABEL_TEMPLATES,  # noqa: E402
-                    STYLE_KEYS, TEMPLATES, clip_plan, delete_profile, load_profiles, plain_under, save_profile,
-                    save_settings)
+                    STYLE_KEYS, TEMPLATES, clip_plan, delete_profile, load_profiles, plain_under, plan_words,
+                    save_profile, save_settings, split_wanted)
 from highlight import pick_shots, product_clips, propose_hooks, select_clips  # noqa: E402
+import pipeline  # noqa: E402
 from pipeline import sig as _sig  # noqa: E402
 from render import preview_clip, render_clip, render_long, smart_split  # noqa: E402
 from sfx import ensure_sfx  # noqa: E402
@@ -324,7 +325,9 @@ def show_upload(video, state):
     return src if src and view.plays_as_is(src) else None
 
 
-def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()):
+def analyze(video, context, n_clips, min_s, max_s, syl=6, split=None, progress=gr.Progress()):
+    """Tab ①: transcribe, let Claude pick the clips, save as a new work. `split` (the tick box of tab ①; None = as
+    saved): when the video shows several products, every product that got no clip gets one right away."""
     logs = []
     early = None
 
@@ -371,9 +374,26 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         if fixed:
             log(f"แก้คำตามพจนานุกรม {fixed} จุด")
         glossary.fix_products(sel.get("products"), g)
-        progress(0.97, desc="บันทึกงาน…")
+        progress(0.89, desc="บันทึกงาน…")  # the bar only moves forward: clips for the other products come next
         proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""),
                                    sel.get("products"))
+        many = len(proj.get("products") or []) > 1
+        if many and (split_wanted(_cfg_now()) if split is None else split):
+            # a video with several products: nobody should have to ask for the other clips one by one in tab ②
+            lacking = sum(1 for r in project.product_rows(proj)[0] if not r["clips"])
+            if lacking:
+                log(f"พบสินค้า {len(proj['products'])} รายการ → ให้ Claude ตัดคลิปให้ครบทุกสินค้า (อีก {lacking} รายการ)…")
+                progress(0.9, desc=f"Claude กำลังตัดคลิปของสินค้าอีก {lacking} รายการ (ชุดละประมาณ 30–90 วินาที)")
+                yield idle()
+                try:
+                    told = pipeline.split_rest(proj, min_s, max_s, {**CFG, "caption_syllables": int(syl)}, log,
+                                               lambda f, d="": progress(0.9 + 0.07 * f, desc=d),
+                                               how=pipeline.SPLIT_HOW_HERE)[1]
+                except Exception as e:  # an extra: whatever goes wrong in it, the work is there with what it has
+                    told = (f"ตัดเป็นสินค้าละคลิปไม่สำเร็จ ({(str(e) or type(e).__name__)[:200]}) → "
+                            + pipeline.SPLIT_HOW_HERE)
+                if told:
+                    log(told)
         if timeline.ensure_onsets(proj):  # where the voice really starts in each phrase (cuts begin there)
             project.save(proj)
         if early.running():
@@ -381,9 +401,13 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         early.give(proj)
         early = None
         progress(1.0, desc="เสร็จ")
-        if len(proj.get("products") or []) > 1:
-            log(f"พบสินค้า {len(proj['products'])} รายการ → ด้านบนของแท็บ ② เลือกได้ว่าจะซอยเป็นสินค้าละคลิปไหม "
-                "และกำลังทำรูปสินค้าพร้อมข้อความโพสต์ให้")
+        if many:
+            rows = project.product_rows(proj)[0]
+            left = sum(1 for r in rows if not r["clips"])
+            log(f"พบสินค้า {len(rows)} รายการ → "
+                + (f"ยังไม่มีคลิป {left} รายการ: กดปุ่ม ✂️ ใต้ตารางสินค้าในแท็บ ② เพื่อตัดเพิ่มได้" if left
+                   else f"ทุกสินค้ามีคลิปของตัวเองแล้ว (รวม {len(proj['clips'])} คลิป)")
+                + " · กำลังทำรูปสินค้าพร้อมข้อความโพสต์ให้")
         log("เสร็จ → ตรวจสินค้าและซับในแท็บ ② แล้วกดปุ่ม “ถัดไป” ไปขั้นที่ ③ สไตล์ซับ และ ④ ทำคลิป (งานนี้ถูกบันทึกไว้ เปิดกลับมาทำต่อได้)")
         yield _loaded(proj, "\n".join(logs))
     except Exception as e:
@@ -400,10 +424,18 @@ def _mmss(t):
 
 
 PROD_HEADERS = ["#", "สินค้า (แก้ได้)", "ราคาที่พูด (แก้ได้)", "จุดขาย (แก้ได้)", "ตำหนิ (แก้ได้)", "ช่วงในวิดีโอ",
-                "คลิปที่ได้"]
+                "มีคลิปหรือยัง"]
+# the last column of the product table: a product with a clip, and one without - told apart at a glance
+HAS_CLIP = "✅ มีแล้ว"
+NO_CLIP = "⬜ ยังไม่มีคลิป"
+# the box under the product table that cuts clips for the products that are ticked: open with these words while a
+# product has no clip, folded away with the others when every product has one
+SPLIT_TODO = "✂️ ตัดคลิปให้สินค้าที่ยังไม่มีคลิป"
+SPLIT_MORE = "✂️ อยากได้คลิปของสินค้าไหนเพิ่มอีก (ไม่ต้องแตะก็ได้)"
+SPLIT_BTN = "✂️ ตัดคลิปให้สินค้าที่ติ๊กไว้"
 POST_LABEL = "ข้อความโพสต์ของสินค้าที่เลือก (แก้ได้ · บันทึกเองเมื่อคลิกออกจากช่อง)"
 SPLIT_BATCH = 5  # products per request when Claude cuts one clip for each
-N_PD = 12        # how many outputs the product box has (PD_OUTS)
+N_PD = 13        # how many outputs the product box has (PD_OUTS)
 
 
 def _cfg_now():
@@ -422,8 +454,13 @@ PLAIN_NOTE = ("**สินค้าที่พูดถึงไม่ถึง
               "เรียงตามที่พูดจริง ไม่สลับประโยค · ความยาวข้างบนใช้กับสินค้าที่พูดถึง {s} วินาทีขึ้นไป")
 # under the same sliders: what is set there stays, and it is not only for this page. It also says what the program
 # itself starts with, because a value that is kept no longer comes back on its own
-PLAN_NOTE = ("โปรแกรม**จำค่าชุดนี้ไว้ให้** เปิดครั้งต่อไปไม่ต้องตั้งใหม่ (ค่าตั้งต้นของโปรแกรมคือ {} คลิป ยาว {}–{} วินาที) · "
-             "วิดีโอที่ส่งเข้ามาทาง **Google Drive** (แท็บ ⑥) ก็ตัดด้วยค่าชุดนี้").format(*clip_plan({}))
+PLAN_NOTE = ("โปรแกรม**จำค่าชุดนี้ไว้ให้** เปิดครั้งต่อไปไม่ต้องตั้งใหม่ (ค่าตั้งต้นของโปรแกรมคือ {} คลิป ยาว {}–{} วินาที "
+             "และติ๊กช่องสินค้าละคลิป) · วิดีโอที่ส่งเข้ามาทาง **Google Drive** (แท็บ ⑥) ก็ตัดด้วยค่าชุดนี้"
+             ).format(*clip_plan({}))
+# the tick box in that box: what a video with several products gets
+SPLIT_AUTO_LABEL = "วิดีโอที่มีหลายสินค้า: ตัดเป็นสินค้าละคลิปให้เอง"
+SPLIT_AUTO_INFO = ("ติ๊กไว้ = วิเคราะห์เสร็จแล้วทุกสินค้ามีคลิปของตัวเอง (ใช้ Claude เพิ่ม 1 ครั้งต่อสินค้า 5 ชิ้น) · "
+                   "ไม่ติ๊ก = ได้ตามจำนวนคลิปด้านบน แล้วกดตัดเพิ่มเองได้ในแท็บ ②")
 
 
 # in the browser, before the three values go to keep_plan: each inside the limits of its slider, an emptied box as
@@ -435,30 +472,43 @@ PLAN_FIT_JS = ("(n, lo, hi) => { const fit = (v, a, b) => "
                "return [fit(n, %d, %d), fit(lo, %d, %d), fit(hi, %d, %d)]; }" % (*CLIP_COUNT, *CLIP_MIN_S, *CLIP_MAX_S))
 
 
-def plan_label(n, lo, hi):
-    """The heading of the box with those sliders: it says what is set, so nobody has to open the box to know."""
-    return f"ตั้งค่าเพิ่มเติม · ตอนนี้: {n} คลิป ยาว {lo}–{hi} วินาที (ไม่ต้องแตะก็ได้)"
+def plan_label(cfg=None):
+    """The heading of the box with those sliders: it says what is set (as saved, or as in `cfg`), so nobody has to
+    open the box to know."""
+    return f"ตั้งค่าเพิ่มเติม · ตอนนี้: {plan_words(load_settings() if cfg is None else cfg, True)} (ไม่ต้องแตะก็ได้)"
 
 
-def keep_plan(n, lo, hi):
-    """Tab ①: the number of clips and their length are kept as soon as they are set - the next start shows them
-    again, and a video that comes in through the watched folder is cut with them. Returns the heading of the box."""
-    vals = {k: v for k, v in zip(("clip_count", "clip_min_s", "clip_max_s"), (n, lo, hi))  # what is no number
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}  # is left as saved
+def _keep(vals, what):
+    """Save settings of that box; a failure must not stop the page. Returns the heading of the box as it is now."""
     try:
         if vals:
             save_settings(vals)
             CFG.update(vals)
     except Exception as e:
-        print(f"[AutoClip] บันทึกจำนวนและความยาวคลิปไม่ได้: {str(e)[:200]}")
-    return gr.update(label=plan_label(*clip_plan(load_settings())))
+        print(f"[AutoClip] บันทึก{what}ไม่ได้: {str(e)[:200]}")
+    return gr.update(label=plan_label())
+
+
+def keep_plan(n, lo, hi):
+    """Tab ①: the number of clips and their length are kept as soon as they are set - the next start shows them
+    again, and a video that comes in through the watched folder is cut with them. Returns the heading of the box."""
+    return _keep({k: v for k, v in zip(("clip_count", "clip_min_s", "clip_max_s"), (n, lo, hi))  # what is no number
+                  if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)},  # stays as saved
+                 "จำนวนและความยาวคลิป")
+
+
+def keep_split(on):
+    """Tab ①: the tick box "a clip for every product" is kept as soon as it is clicked. Returns the heading."""
+    return _keep({"clip_split": bool(on)}, "ช่องสินค้าละคลิป")
 
 
 def load_plan():
-    """The number of clips and their length as last saved -> the sliders of tab ① and the heading of their box
-    (a reloaded page must not show older values than the file holds)."""
-    n, lo, hi = clip_plan(load_settings())
-    return gr.update(value=n), gr.update(value=lo), gr.update(value=hi), gr.update(label=plan_label(n, lo, hi))
+    """The number of clips, their length and the tick box as last saved -> the controls of tab ① and the heading of
+    their box (a reloaded page must not show older values than the file holds)."""
+    cfg = load_settings()
+    n, lo, hi = clip_plan(cfg)
+    return (gr.update(value=n), gr.update(value=lo), gr.update(value=hi), gr.update(label=plan_label(cfg)),
+            gr.update(value=split_wanted(cfg)))
 
 
 def _product(state, pid):
@@ -488,23 +538,31 @@ def _shot_items(state):
 
 def products_view(state, pick=None):
     """Everything in the product box of tab ② (order = PD_OUTS): what is for sale in this video - name, price,
-    where in the video, which clips sell it - the choice to cut one clip per product, pictures and post texts,
+    where in the video, whether it has a clip - the box that cuts clips for products, pictures and post texts,
     whether the products are in the Excel stock list, and which list that is."""
     rows, rest = project.product_rows(state) if state else ([], [])
     if not rows:
         return (gr.update(visible=False), "", [], gr.update(choices=[], value=[]), [], "", [],
                 gr.update(choices=[], value=None), gr.update(value="", label=POST_LABEL), "",
-                gr.update(), gr.update(visible=False))
+                gr.update(), gr.update(visible=False), gr.update())
     esc = html.escape
     priced = sum(1 for r in rows if r["price"])
     empty = [r for r in rows if not r["clips"]]
-    head = f"พบสินค้า <b>{len(rows)}</b> รายการ · พูดราคา {priced} รายการ"
+    # first of all, in one glance: does every product have a clip - and if not, which ones do not, and what to press
     if empty:
-        head += (f" · <span class='pd-warn'>ยังไม่มีคลิป {len(empty)} รายการ</span> → ถ้าอยากได้คลิปของสินค้านั้น "
-                 "ติ๊กชื่อด้านล่างแล้วกด <b>ตัดเป็นสินค้าละคลิป</b>")
+        names = " · ".join(esc(r["name"]) for r in empty[:8]) + (" …" if len(empty) > 8 else "")
+        status = (f"<div class='pd-status pd-todo' id='pd-status'>⬜ <b>ยังไม่มีคลิป {len(empty)} จาก {len(rows)} "
+                  f"รายการ</b>: {names}<br>→ กดปุ่มสีส้ม <b>{SPLIT_BTN}</b> ใต้ตารางได้เลย "
+                  "(ติ๊กชิ้นที่ยังไม่มีคลิปไว้ให้แล้ว)</div>")
+    elif len(rows) == 1:
+        status = "<div class='pd-status pd-ok' id='pd-status'>✅ <b>สินค้านี้มีคลิปแล้ว</b></div>"
+    else:
+        status = (f"<div class='pd-status pd-ok' id='pd-status'>✅ <b>ครบแล้ว</b>: สินค้าทั้ง {len(rows)} รายการ"
+                  "มีคลิปของตัวเอง</div>")
+    head = f"พบสินค้า <b>{len(rows)}</b> รายการ · พูดราคา {priced} รายการ"
     if rest:
         head += " · คลิปที่ไม่ได้ผูกกับสินค้า: " + ", ".join(esc(project.clip_label(c)) for c in rest)
-    head = (f"<div class='pd-head'>{head}</div><div class='pd-foot'>Claude สรุปจากบทพูด ตรวจชื่อและราคากับของจริง "
+    head = (f"{status}<div class='pd-head'>{head}</div><div class='pd-foot'>Claude สรุปจากบทพูด ตรวจชื่อและราคากับของจริง "
             "ผิดตรงไหนแก้ในตารางได้เลย รูปและข้อความโพสต์จะเปลี่ยนตาม · ลบชื่อให้ว่าง = เอาสินค้านั้นออกจากรายการ</div>")
     # how long each product is talked about: one that gets less than the limit is not cut into a highlight
     under = _plain_s()
@@ -517,18 +575,23 @@ def products_view(state, pick=None):
     data = [[str(r["n"]), r["name"], r["price"], r["note"], r["flaws"],
              (f"{_mmss(r['s'])}–{_mmss(r['e'])}" + (f" (พูด {int(talk[r['pid']])} วิ)" if talk.get(r["pid"]) else "")
               if r["s"] is not None else "-"),
-             ", ".join(project.clip_label(c) for c in r["clips"]) or "ยังไม่มีคลิป"] for r in rows]
+             # "(คลิป 1)" stays together where the column is narrow: \u00a0 is a space that does not break the line
+             (f"{HAS_CLIP} (คลิป\u00a0{', '.join(str(c.get('uid', '?')) for c in r['clips'])})" if r["clips"]
+              else NO_CLIP)] for r in rows]
     choices = [(f"{r['n']}. {r['name']}"[:60], r["pid"]) for r in rows]
+    # the same names where clips are asked for: one that has a clip says so, and only the others are ticked
+    ticks = [(f"{r['n']}. {r['name']}"[:60] + (" (มีคลิปแล้ว)" if r["clips"] else ""), r["pid"]) for r in rows]
     pids = [r["pid"] for r in rows]
     items = _shot_items(state)
     if pick not in pids:
         pick = items[0][2] if items else pids[0]
     xl, files = _xl_pick(state)
     return (gr.update(visible=True, label=f"🛍️ สินค้าในวิดีโอนี้ ({len(rows)} รายการ)"), head, data,
-            gr.update(choices=choices, value=[r["pid"] for r in empty]),
+            gr.update(choices=ticks, value=[r["pid"] for r in empty]),
             [(path, cap) for path, cap, _ in items], shots.all_post(state), shots.files(state),
             gr.update(choices=choices, value=pick), _post_view(state, pick), _stock_note(state, xl, files),
-            gr.update(choices=_xl_choices(files), value=xl), gr.update(visible=xl == stock.NEW))
+            gr.update(choices=_xl_choices(files), value=xl), gr.update(visible=xl == stock.NEW),
+            gr.update(label=SPLIT_TODO, open=True) if empty else gr.update(label=SPLIT_MORE, open=False))
 
 
 XL_NEW_LABEL = "➕ สร้างไฟล์ใหม่…"
@@ -1978,6 +2041,22 @@ CSS = """
 .pd-head { margin: 2px 0 4px; }
 .pd-foot { opacity: .8; font-size: .92em; margin-bottom: 4px; }
 .pd-warn { color: #e8590c; font-weight: 600; }
+/* the first thing in the product box: every product has a clip (green), or which ones have none (amber) */
+.pd-status { padding: 10px 14px; border-radius: 10px; font-size: 1.1em; line-height: 1.65; margin: 2px 0 10px; }
+.pd-ok { background: rgba(34, 197, 94, .16); border: 1px solid rgba(34, 197, 94, .55); }
+.pd-todo { background: rgba(245, 158, 11, .16); border: 1px solid rgba(245, 158, 11, .6); }
+/* the box that cuts those clips, right under the table */
+#split-box { margin: 4px 0 12px; }
+/* the heading of a box that folds, when it needs two lines (a long one, or a narrow window): the second line starts
+   at the left like the first, and the little arrow keeps the height of one line - Gradio stretches it to the height
+   of the heading, and turned on its side (box closed) it then reaches past the edge of the box, which puts a scroll
+   bar under the heading */
+.gr-accordion > button.label-wrap { align-items: center; gap: 10px; text-align: left; }
+.gr-accordion > button.label-wrap > .icon { flex: none; }
+/* its button keeps the height of a button, in the middle of the row: the ticks beside it take two or three lines
+   when there are many products, and a button stretched to that height is a wall of orange */
+#split-btn { font-size: var(--text-lg) !important; font-weight: 600 !important; white-space: nowrap;
+  align-self: center; min-height: 64px; }
 #stock-box { padding: 10px 12px 4px !important; margin: 6px 0 12px; border-radius: 10px !important;
   border: 1px solid rgba(31, 122, 67, .6) !important; }
 #stock-box .box-title { font-size: 1.1em; margin-bottom: 6px; }
@@ -2093,10 +2172,12 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                                          placeholder="เช่น ไดร์เป่าผม Dyson Supersonic ราคา 12,900 ลด 20% ใน Shopee")
                     analyze_btn = gr.Button("▶ เริ่มวิเคราะห์วิดีโอ", variant="primary", size="lg")
                     _n0, _lo0, _hi0 = clip_plan(CFG)  # as set last: the program keeps them (keep_plan)
-                    with gr.Accordion(plan_label(_n0, _lo0, _hi0), open=False, elem_id="plan-box") as plan_box:
+                    with gr.Accordion(plan_label(CFG), open=False, elem_id="plan-box") as plan_box:
                         n_clips = gr.Slider(*CLIP_COUNT, value=_n0, step=1, label="จำนวนคลิป",
-                                            info="ถ่ายหลายสินค้าในคลิปเดียว: ปล่อยไว้ที่ 1 ได้ ถ้าระบบพบหลายสินค้า "
-                                                 "จะให้เลือกในแท็บ ② ว่าจะซอยเป็นสินค้าละคลิปไหม")
+                                            info="ใช้กับวิดีโอที่พูดถึงสินค้าเดียว · วิดีโอที่มีหลายสินค้า "
+                                                 "ดูช่องติ๊กด้านล่างนี้")
+                        split_auto = gr.Checkbox(split_wanted(CFG), label=SPLIT_AUTO_LABEL, info=SPLIT_AUTO_INFO,
+                                                 elem_id="plan-split")
                         with gr.Row():
                             min_s = gr.Slider(*CLIP_MIN_S, value=_lo0, step=5, label="ยาวอย่างน้อย (วิ)")
                             max_s = gr.Slider(*CLIP_MAX_S, value=_hi0, step=5, label="ยาวไม่เกิน (วิ)")
@@ -2135,7 +2216,18 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                                           # "ช่วงในวิดีโอ" holds "0:12–0:31 (พูด 14 วิ)": two lines of 9 letters
                                           # each need 12% in a window 1024 wide (9% broke them into four)
                                           column_widths=["4%", "20%", "13%", "19%", "17%", "12%", "15%"],
-                                          max_height=300)
+                                          # six products with two lines each are seen at once: which of them has a
+                                          # clip is read without scrolling inside the table (300 showed three)
+                                          max_height=460)
+                # right under the table that says which product has no clip: the way to get those clips. Open while
+                # one is missing, folded away when every product has its clip (products_view sets both)
+                with gr.Accordion(SPLIT_TODO, open=False, elem_id="split-box") as split_box:
+                    with gr.Row(equal_height=True):
+                        split_pick = gr.CheckboxGroup([], value=[], scale=5, show_select_all=True,
+                                                      label="ติ๊กสินค้าที่อยากได้คลิป "
+                                                            "(ความยาวคลิปใช้ค่าที่ตั้งไว้ในแท็บ ①)")
+                        split_btn = gr.Button(SPLIT_BTN, variant="primary", scale=1, min_width=290,
+                                              elem_id="split-btn")
                 with gr.Group(elem_id="stock-box"):
                     gr.HTML("<b>📗 เก็บรายการสินค้าชุดนี้ลงไฟล์ Excel</b>", elem_classes="box-title")
                     with gr.Row(equal_height=True, elem_id="stock-row"):
@@ -2147,11 +2239,6 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                                               elem_id="stock-save")
                         stock_open_btn = gr.Button("📂 เปิดไฟล์ Excel", scale=2, min_width=170)
                     stock_msg = gr.HTML(elem_classes="pd-foot")
-                with gr.Row(equal_height=True):
-                    split_pick = gr.CheckboxGroup([], value=[], scale=5, show_select_all=True,
-                                                  label="ซอยเป็นสินค้าละคลิป: ติ๊กสินค้าที่อยากได้คลิป "
-                                                        "(ความยาวคลิปใช้ค่าที่ตั้งไว้ในแท็บ ①)")
-                    split_btn = gr.Button("✂️ ตัดเป็นสินค้าละคลิป", variant="primary", scale=1, min_width=270)
                 with gr.Row(equal_height=False):
                     with gr.Column(scale=3):
                         prod_gal = gr.Gallery(label="รูปสินค้าพร้อมราคา (คลิกรูปเพื่อเลือกสินค้า)", columns=5,
@@ -2434,9 +2521,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     mk_push = dict(fn=None, inputs=[mk_data], outputs=None,
                    js="(d) => { try { window.acMarks = JSON.parse(d || '{}'); } catch (e) { window.acMarks = {}; } }")
     PD_OUTS = [prod_acc, prod_html, prod_table, split_pick, prod_gal, all_post, prod_files, prod_dd, prod_post,
-               stock_msg, stock_pick, stock_new]
+               stock_msg, stock_pick, stock_new, split_box]
     pd_sync = dict(fn=products_view, inputs=[state, prod_dd], outputs=PD_OUTS, show_progress="hidden")
-    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl], LOAD_OUTS,
+    analyze_btn.click(analyze, [video, context, n_clips, min_s, max_s, syl, split_auto], LOAD_OUTS,
                       show_progress_on=logbox).then(**pd_sync).then(**pv).then(**tl_sync).then(**tl_push).then(
         auto_shots, [state, prod_dd], [state, *PD_OUTS], show_progress_on=prod_gal)
     open_btn.click(open_project, proj_dd, LOAD_OUTS, show_progress_on=logbox).then(**pd_sync).then(**pv).then(
@@ -2450,7 +2537,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
     for _c in (n_clips, min_s, max_s):
         _c.change(keep_plan, [n_clips, min_s, max_s], plan_box, js=PLAN_FIT_JS, show_progress="hidden",
                   trigger_mode="always_last")
-    demo.load(load_plan, None, [n_clips, min_s, max_s, plan_box], show_progress="hidden")
+    # the tick box beside them: a click is all that changes it, so "input" is enough here
+    split_auto.input(keep_split, split_auto, plan_box, show_progress="hidden")
+    demo.load(load_plan, None, [n_clips, min_s, max_s, plan_box, split_auto], show_progress="hidden")
     demo.load(refresh_projects, None, proj_dd)
     proj_dd.focus(refresh_projects, None, proj_dd, show_progress="hidden")  # picks up work sent in from a phone
     inbox_list = dict(fn=lambda: gr.update(choices=phone.inbox()), inputs=None, outputs=inbox_dd,

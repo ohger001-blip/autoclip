@@ -99,15 +99,18 @@ def render_all(proj, cfg, log=print, progress=None):
 
 
 SPLIT_BATCH = 5  # products per request when Claude cuts one clip for each (as in tab ②)
-SPLIT_HOW = "เปิดงานนี้บนคอมที่แท็บ ① → เปิดงานเดิม แล้วกด ✂️ ตัดเป็นสินค้าละคลิป ในแท็บ ② ได้"
+# how to get the missing clips by hand - for work that ran without the screen, and for the analysis in tab ①
+SPLIT_HOW = "เปิดงานนี้บนคอมที่แท็บ ① → เปิดงานเดิม แล้วกดปุ่ม ✂️ ตัดคลิปให้สินค้าที่ติ๊กไว้ ใต้ตารางสินค้าในแท็บ ② ได้"
+SPLIT_HOW_HERE = "กดปุ่ม ✂️ ตัดคลิปให้สินค้าที่ติ๊กไว้ ใต้ตารางสินค้าในแท็บ ② เพื่อลองอีกครั้งได้"
 
 
-def split_rest(proj, min_s, max_s, cfg, log=print, progress=None):
-    """What the button "ตัดเป็นสินค้าละคลิป" of tab ② does, for work that runs without the screen: when the video
-    shows several products, every product that has no clip yet gets one (Claude cuts them, a few products per
-    request) and the clips join the work.
+def split_rest(proj, min_s, max_s, cfg, log=print, progress=None, how=SPLIT_HOW):
+    """A clip for every product: when the video shows several products, each one that has no clip yet gets one
+    (Claude cuts them, a few products per request, as the button under the product table of tab ② does) and the
+    clips join the work. Runs after the analysis - in tab ① and for work that comes in without the screen.
 
-    Returns (the clips that were added, a sentence for the user when a product is still without a clip - else "").
+    Returns (the clips that were added, a sentence for the user when a product is still without a clip - else "";
+    `how` is the end of that sentence: the way to get the clip by hand).
     What was cut before a request failed stays in the work."""
     import highlight
 
@@ -144,7 +147,7 @@ def split_rest(proj, min_s, max_s, cfg, log=print, progress=None):
     if not left:
         return added, ""
     why = f"ตัดไม่สำเร็จ: {problem}" if problem else "Claude ไม่ได้ส่งคลิปของสินค้านี้กลับมา"
-    return added, f"สินค้าที่ยังไม่ได้คลิปของตัวเอง: {', '.join(left)} ({why}) → {SPLIT_HOW}"
+    return added, f"สินค้าที่ยังไม่ได้คลิปของตัวเอง: {', '.join(left)} ({why}) → {how}"
 
 
 def run(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None, split=False, note=None):

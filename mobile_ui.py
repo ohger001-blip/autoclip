@@ -13,17 +13,16 @@ import gradio as gr
 import phone
 import post_guides
 import watch
-from config import clip_plan, load_settings, save_settings
+from config import load_settings, plan_words, save_settings
 
 TAB = "⑥ มือถือ"
 INTRO = ("ส่งวิดีโอจากมือถือให้คอมเครื่องนี้ตัดและเรนเดอร์เอง แล้วรับคลิปกลับไปโพสต์ · "
          "**อยู่บ้าน** ใช้หน้ามือถือ (สแกน QR) · **นอกบ้าน** ใช้ Google Drive")
-SPLIT_LABEL = "ถ้าวิดีโอมีหลายสินค้า ตัดเป็นสินค้าละคลิปให้เอง (ใช้ Claude เพิ่ม เหมือนกดปุ่ม ✂️ ในแท็บ ②)"
 SETTINGS_NOTE = """
 งานที่ให้คอม **ตัดและเรนเดอร์เอง** (จากหน้ามือถือหรือ Google Drive) ใช้การตั้งค่าบนคอมเครื่องนี้แบบนี้
 
 - ✅ **ใช้** — สไตล์ทั้งหมดในแท็บ ③ ตามที่ตั้งไว้ล่าสุด (ซับ ป้ายฮุก/CTA เสียงเอฟเฟค) และพจนานุกรมคำเฉพาะในแท็บ ②
-- ☁️ **Google Drive** — จำนวนและความยาวคลิปใช้ค่าที่ตั้งไว้ล่าสุดในแท็บ ① (กล่อง "ตั้งค่าเพิ่มเติม") · ถ้าวิดีโอมีหลายสินค้าและติ๊ก "ตัดเป็นสินค้าละคลิปให้เอง" ที่แผงทางขวา สินค้าที่ยังไม่มีคลิปจะได้คลิปของตัวเอง เหมือนกดปุ่ม ✂️ ในแท็บ ② · ข้อมูลสินค้าใช้ชื่อไฟล์วิดีโอ
+- ☁️ **Google Drive** — ตัดแบบเดียวกับวิดีโอที่ใส่บนคอม ตามค่าที่ตั้งไว้ล่าสุดในแท็บ ① (กล่อง "ตั้งค่าเพิ่มเติม"): จำนวนคลิป ความยาวคลิป และช่องติ๊ก "ตัดเป็นสินค้าละคลิปให้เอง" (ติ๊กไว้ = วิดีโอที่มีหลายสินค้าได้คลิปครบทุกสินค้า) · ข้อมูลสินค้าใช้ชื่อไฟล์วิดีโอ
 - 📱 **หน้ามือถือ** — จำนวนคลิป ความยาวคลิป และข้อมูลสินค้า เลือกและพิมพ์ในหน้ามือถือตอนส่ง
 - ❌ **ไม่ใช้** — ตัวเลือกในแท็บ ④ (ไม่มีเพลงประกอบ ไม่มี "CTA เดียวกันทุกคลิป" ส่วนซับ เสียงเอฟเฟค และซูม เปิดเสมอ)
 - ⏭️ **ข้าม** — ขั้นตรวจและแก้ซับในแท็บ ② และการโพสต์ในแท็บ ⑤ (ได้ไฟล์คลิปกับแคปชันกลับไป)
@@ -78,16 +77,15 @@ def phone_new_link(confirmed):
 
 # ---------------------------------------------------------------- watched folder (Google Drive, anywhere)
 def _watch_options():
-    """(folder, one clip per product, keep awake) as saved, made safe for the controls."""
+    """(folder, keep awake) as saved, made safe for the controls."""
     cfg = load_settings()
-    return cfg.get("watch_folder", ""), bool(cfg.get("watch_split", True)), bool(cfg.get("watch_awake", True))
+    return cfg.get("watch_folder", ""), bool(cfg.get("watch_awake", True))
 
 
 def uses_md():
-    """The line of the panel that says how a video from the folder is cut: with the values of tab ①, as they are
-    saved right now."""
-    n, lo, hi = clip_plan(load_settings())
-    return (f"✂️ วิดีโอที่เข้ามาจะถูกตัดตามค่าในแท็บ ① ตอนนี้คือ **{n} คลิป ยาว {lo}–{hi} วินาที** "
+    """The line of the panel that says how a video from the folder is cut: the way tab ① is set, as it is saved
+    right now - the number and the length of the clips, and a clip for every product or not."""
+    return (f"✂️ วิดีโอที่เข้ามาจะถูกตัดตามค่าในแท็บ ① ตอนนี้คือ **{plan_words(load_settings())}** "
             "(เปลี่ยนได้ที่แท็บ ① ในกล่อง “ตั้งค่าเพิ่มเติม”)")
 
 
@@ -107,11 +105,11 @@ def watch_find():
     return found[0]
 
 
-def watch_save(split, awake):
-    save_settings({"watch_split": bool(split), "watch_awake": bool(awake)})
+def watch_save(awake):
+    save_settings({"watch_awake": bool(awake)})
 
 
-def watch_start(folder, split, awake, asked):
+def watch_start(folder, awake, asked):
     try:
         path = watch.check(folder)
     except ValueError as e:
@@ -122,7 +120,7 @@ def watch_start(folder, split, awake, asked):
                    f"ตามจำนวน) แล้วย้ายไฟล์ไปไว้ใน \"{watch.ORIG_DIR}\" · ถ้าตั้งใจแบบนั้นให้กดเริ่มอีกครั้ง "
                    "ถ้าไม่ ให้เลือกโฟลเดอร์ว่างแทน", duration=None)
         return (*watch_view(), path, path)
-    watch_save(split, awake)
+    watch_save(awake)
     try:
         path = watch.start(path)
     except ValueError as e:
@@ -173,7 +171,7 @@ def tick_only_here(evt: gr.SelectData):
 # ---------------------------------------------------------------- UI
 def build(tabs):
     """Create the tab inside the current gr.Tabs() `tabs`. Returns what app.py needs for the page-load event."""
-    w_folder, w_split, w_awake = _watch_options()
+    w_folder, w_awake = _watch_options()
     with gr.Tab(TAB, id="mobile") as tab:
         gr.Markdown(INTRO)
         with gr.Row(equal_height=False):
@@ -200,7 +198,6 @@ def build(tabs):
                                               label="โฟลเดอร์ที่ให้โปรแกรมเฝ้า (อยู่ใน Google Drive บนคอมเครื่องนี้)",
                                               placeholder="เช่น G:\\My Drive\\AutoClip")
                     watch_uses = gr.Markdown(uses_md(), elem_id="watch-uses")
-                    watch_split = gr.Checkbox(w_split, label=SPLIT_LABEL, elem_id="watch-split")
                     watch_awake = gr.Checkbox(w_awake, label="กันคอมเข้าโหมดสลีปเองระหว่างเฝ้า (จอดับได้ตามปกติ)")
                     with gr.Row():
                         watch_find_btn = gr.Button("ค้นหา Google Drive ในเครื่องนี้", scale=3, min_width=300)
@@ -220,11 +217,10 @@ def build(tabs):
 
     watch_outs = [watch_box, watch_on_btn, watch_off_btn]
     watch_find_btn.click(watch_find, None, watch_folder)
-    watch_on_btn.click(watch_start, [watch_folder, watch_split, watch_awake, watch_asked],
+    watch_on_btn.click(watch_start, [watch_folder, watch_awake, watch_asked],
                        watch_outs + [watch_folder, watch_asked])
     watch_off_btn.click(watch_stop, None, watch_outs)
-    for comp in (watch_split, watch_awake):
-        comp.input(watch_save, [watch_split, watch_awake], None, show_progress="hidden")
+    watch_awake.input(watch_save, watch_awake, None, show_progress="hidden")
 
     live_outs = watch_outs + [jobs_box, watch_uses]
     timer.tick(live, None, live_outs, show_progress="hidden")
@@ -234,5 +230,5 @@ def build(tabs):
     def on_load():
         return (*phone_view(), *live(), *_watch_options())
 
-    load_outs = phone_outs + live_outs + [watch_folder, watch_split, watch_awake]
+    load_outs = phone_outs + live_outs + [watch_folder, watch_awake]
     return types.SimpleNamespace(tab=tab, on_load=on_load, load_outs=load_outs)
