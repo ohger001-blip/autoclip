@@ -52,7 +52,7 @@ import shots  # noqa: E402
 import stock  # noqa: E402
 import view  # noqa: E402
 from config import (FONTS, LABEL_KEYS, LABEL_TEMPLATES, STYLE_KEYS, TEMPLATES, delete_profile,  # noqa: E402
-                    load_profiles, save_profile, save_settings)
+                    load_profiles, plain_under, save_profile, save_settings)
 from highlight import pick_shots, product_clips, propose_hooks, select_clips  # noqa: E402
 from pipeline import sig as _sig  # noqa: E402
 from render import preview_clip, render_clip, render_long, smart_split  # noqa: E402
@@ -360,7 +360,7 @@ def analyze(video, context, n_clips, min_s, max_s, syl=6, progress=gr.Progress()
         progress(0.88, desc="Claude กำลังอ่านบทและเลือกท่อนไฮไลท์ (ประมาณ 30–90 วินาที)")
         yield idle()
         sel = select_clips(phrases, int(n_clips), int(min_s), int(max_s), context, CFG["claude_model"], log,
-                           syllables=int(syl), glossary_note=glossary.claude_note(g))
+                           syllables=int(syl), glossary_note=glossary.claude_note(g), plain_under_s=_plain_s())
         if not sel["clips"]:
             log("Claude ไม่ได้เลือกคลิปใดเลย ลองปรับความยาวหรือจำนวนคลิป")
             yield idle()
@@ -409,6 +409,17 @@ def _cfg_now():
     return {**CFG, **load_settings()}
 
 
+def _plain_s():
+    """A product that is talked about for less than this many seconds is not cut into a highlight (0 = the rule
+    is off)."""
+    return plain_under(CFG)
+
+
+# the rule in words, under the sliders for the length of a clip in tab ① ({s} = the seconds)
+PLAIN_NOTE = ("**สินค้าที่พูดถึงไม่ถึง {s} วินาที ไม่ตัดไฮไลท์** → คลิปของสินค้านั้นคือทุกประโยคที่พูดถึงมัน "
+              "เรียงตามที่พูดจริง ไม่สลับประโยค · ความยาวข้างบนใช้กับสินค้าที่พูดถึง {s} วินาทีขึ้นไป")
+
+
 def _product(state, pid):
     return next((p for p in project.ensure_pids(state) if p["pid"] == pid), None) if state else None
 
@@ -454,8 +465,17 @@ def products_view(state, pick=None):
         head += " · คลิปที่ไม่ได้ผูกกับสินค้า: " + ", ".join(esc(project.clip_label(c)) for c in rest)
     head = (f"<div class='pd-head'>{head}</div><div class='pd-foot'>Claude สรุปจากบทพูด ตรวจชื่อและราคากับของจริง "
             "ผิดตรงไหนแก้ในตารางได้เลย รูปและข้อความโพสต์จะเปลี่ยนตาม · ลบชื่อให้ว่าง = เอาสินค้านั้นออกจากรายการ</div>")
+    # how long each product is talked about: one that gets less than the limit is not cut into a highlight
+    under = _plain_s()
+    talk = {p["pid"]: project.talk_seconds(p, state["phrases"]) for p in project.ensure_pids(state)}
+    short = [r for r in rows if 0 < talk.get(r["pid"], 0) < under]
+    if short:
+        head += (f"<div class='pd-foot' id='plain-note'>⏱ พูดถึงไม่ถึง {under:g} วินาที <b>{len(short)}</b> รายการ "
+                 "(ดูช่อง “ช่วงในวิดีโอ”) → เมื่อตัดคลิป สินค้ากลุ่มนี้<b>ไม่ตัดไฮไลท์</b>: "
+                 "ได้ทั้งช่วงที่พูดถึง เรียงตามที่พูดจริง ไม่สลับประโยค</div>")
     data = [[str(r["n"]), r["name"], r["price"], r["note"], r["flaws"],
-             f"{_mmss(r['s'])}–{_mmss(r['e'])}" if r["s"] is not None else "-",
+             (f"{_mmss(r['s'])}–{_mmss(r['e'])}" + (f" (พูด {int(talk[r['pid']])} วิ)" if talk.get(r["pid"]) else "")
+              if r["s"] is not None else "-"),
              ", ".join(project.clip_label(c) for c in r["clips"]) or "ยังไม่มีคลิป"] for r in rows]
     choices = [(f"{r['n']}. {r['name']}"[:60], r["pid"]) for r in rows]
     pids = [r["pid"] for r in rows]
@@ -664,6 +684,8 @@ def split_products(state, table, picks, min_s, max_s, syl, progress=gr.Progress(
     if min_s > max_s:
         min_s, max_s = max_s, min_s
     g = glossary.load()
+    under = _plain_s()
+    short = {p["name"] for p in todo if 0 < project.talk_seconds(p, state["phrases"]) < under}
     added = []
     for i in range(0, len(todo), SPLIT_BATCH):
         part = todo[i:i + SPLIT_BATCH]
@@ -671,7 +693,8 @@ def split_products(state, table, picks, min_s, max_s, syl, progress=gr.Progress(
                                      "(ชุดละประมาณ 30–90 วินาที)")
         try:
             clips = product_clips(state["phrases"], part, int(min_s), int(max_s), state.get("context", ""),
-                                  CFG["claude_model"], lambda m: None, int(syl), glossary.claude_note(g))
+                                  CFG["claude_model"], lambda m: None, int(syl), glossary.claude_note(g),
+                                  plain_under_s=under, every=project.ensure_pids(state))
         except Exception as e:
             if not added:
                 raise gr.Error(f"ตัดคลิปไม่สำเร็จ: {str(e)[:300]}")
@@ -682,7 +705,10 @@ def split_products(state, table, picks, min_s, max_s, syl, progress=gr.Progress(
     if not added:
         raise gr.Error("Claude ไม่ได้ส่งคลิปกลับมา ลองกดอีกครั้ง")
     state.pop("only", None)
-    gr.Info(f"เพิ่ม {len(added)} คลิป: " + ", ".join(project.clip_label(c) for c in added)[:300])
+    whole = sum(1 for c in added if c.get("product") in short)
+    gr.Info(f"เพิ่ม {len(added)} คลิป: " + ", ".join(project.clip_label(c) for c in added)[:300]
+            + (f" · {whole} คลิปเป็นของสินค้าที่พูดถึงไม่ถึง {under:g} วินาที จึงใช้ทั้งช่วงตามลำดับที่พูด ไม่ตัดไฮไลท์"
+               if whole else ""))
     return _end_edit(state, None)
 
 
@@ -1498,6 +1524,10 @@ def render_long_ui(state, table, picks, cta_all, music, subtitles, use_sfx, zoom
         jobs[-1]["cta_text"] = cta_all.strip()
     log(f"รวม {len(jobs)} คลิปเป็นคลิปยาว เรียงตามลำดับในวิดีโอต้นฉบับ: "
         + " → ".join(project.clip_label(c) for c in chosen))
+    spoken = project.plain_long(state, jobs, _plain_s())  # a short product is not cut into a highlight
+    if spoken:
+        log(f"สินค้าที่พูดถึงไม่ถึง {_plain_s():g} วินาที เล่นตามลำดับที่พูดจริง ไม่สลับประโยค: "
+            + ", ".join(project.clip_label(c) for c in spoken) + " (คลิปสั้นของสินค้านั้นไม่ถูกแก้)")
     yield out()
 
     def step(i, n):
@@ -2028,6 +2058,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                         with gr.Row():
                             min_s = gr.Slider(10, 90, value=20, step=5, label="ยาวอย่างน้อย (วิ)")
                             max_s = gr.Slider(15, 120, value=45, step=5, label="ยาวไม่เกิน (วิ)")
+                        if _plain_s():
+                            gr.Markdown(PLAIN_NOTE.format(s=f"{_plain_s():g}"), elem_classes="pd-foot",
+                                        elem_id="plain-rule")
                     with gr.Group():
                         proj_dd = gr.Dropdown(project.list_projects(), value=None,
                                               label="หรือเปิดงานเดิม (ทุกงานถูกบันทึกอัตโนมัติ)")
@@ -2056,7 +2089,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                 prod_html = gr.HTML()
                 prod_table = gr.Dataframe(headers=PROD_HEADERS, datatype=["str"] * len(PROD_HEADERS), interactive=True,
                                           wrap=True, static_columns=[0, 5, 6], elem_id="prod-table", show_label=False,
-                                          column_widths=["4%", "21%", "13%", "21%", "17%", "9%", "15%"],
+                                          # "ช่วงในวิดีโอ" holds "0:12–0:31 (พูด 14 วิ)": two lines of 9 letters
+                                          # each need 12% in a window 1024 wide (9% broke them into four)
+                                          column_widths=["4%", "20%", "13%", "19%", "17%", "12%", "15%"],
                                           max_height=300)
                 with gr.Group(elem_id="stock-box"):
                     gr.HTML("<b>📗 เก็บรายการสินค้าชุดนี้ลงไฟล์ Excel</b>", elem_classes="box-title")
@@ -2308,7 +2343,9 @@ with gr.Blocks(title="AutoClip — ตัดคลิปรีวิว") as dem
                             zoom = gr.Checkbox(value=True, label="ซูม")
                             mouth = gr.Checkbox(value=bool(CFG.get("trim_mouth", True)), label="ตัดเสียงปาก")
                         gr.Markdown("**ในคลิปยาว** (ปุ่ม 🎞️ ใต้ปุ่มสีส้ม) ป้ายฮุกขึ้นตอนเริ่มแต่ละคลิป ป้าย CTA ขึ้นครั้งเดียว"
-                                    "ตอนท้าย เพลงประกอบเล่นต่อเนื่องทั้งคลิป · ได้ไฟล์ `long.mp4`\n\n"
+                                    "ตอนท้าย เพลงประกอบเล่นต่อเนื่องทั้งคลิป · ได้ไฟล์ `long.mp4`"
+                                    + (f" · สินค้าที่พูดถึงไม่ถึง {_plain_s():g} วินาที เล่นตามลำดับที่พูดจริง "
+                                       "(คลิปที่คุณย้ายประโยคเองจะคงลำดับของคุณ)" if _plain_s() else "") + "\n\n"
                                     "**เรนเดอร์ซ้ำไม่ทับของเก่า** = ทุกรอบได้ไฟล์ชื่อใหม่ "
                                     "(`clip01.mp4` → `clip01_v2.mp4` → ...) ไฟล์รอบก่อนยังอยู่ครบ เรียงจากเก่าไปใหม่\n\n"
                                     "**ตัดเสียงปาก** = เริ่มแต่ละท่อนตรงที่เสียงพูดเริ่มจริง "

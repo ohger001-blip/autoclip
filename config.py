@@ -77,6 +77,10 @@ DEFAULTS = {
     # Cut every phrase from where the voice really starts: the smack of the lips, the breath or the dead air
     # before the first word is left out (measured from the sound, see timeline.ensure_onsets). False = as before
     "trim_mouth": True,
+    # A product that is talked about for less than this many seconds is not cut into a highlight: its clip is the
+    # whole talk, in the order it was spoken (see highlight.plain_short). The seconds are those of the speech,
+    # i.e. the length the clip gets; the pauses between the sentences do not count. 0 = always pick a highlight
+    "plain_under_s": 30,
     # Tab ②: words the speech-to-text gave a lower probability than this get a red background (0 = never)
     "unsure_below": 0.6,
     # The Excel stock list (stock.py). "" = outputs/รายการสินค้า.xlsx; else a folder (e.g. one that Google Drive
@@ -112,6 +116,18 @@ def _read_json(path):
             if not left:
                 raise
             time.sleep(0.03)
+
+
+def plain_under(cfg):
+    """The setting "plain_under_s" in seconds: a product that is talked about for less is not cut into a highlight.
+    0 when the rule is switched off or the setting is no usable number."""
+    import math
+
+    try:
+        v = float(cfg.get("plain_under_s") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) and v > 0 else 0.0
 
 
 def load_settings():

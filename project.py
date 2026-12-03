@@ -214,6 +214,53 @@ def _same_name(a, b):
     return bool(a) and a == b
 
 
+def talk_of(product, phrases):
+    """The transcript phrases in which a product is talked about - from the first one about it to the last - in the
+    order they were spoken. Empty when the product has no place in the transcript."""
+    ids = {p["id"]: p for p in phrases}
+    a, b = ids.get(product.get("first_id")), ids.get(product.get("last_id"))
+    if a is None or b is None:
+        return []
+    lo, hi = sorted((a["s"], b["s"]))
+    return sorted((p for p in phrases if lo <= p["s"] <= hi), key=lambda p: (p["s"], p["e"]))
+
+
+def seconds_of(part):
+    """The seconds of speech in some transcript phrases, to the hundredth (so that 30 seconds are 30 and not
+    29.999999999999996)."""
+    return round(sum(p["e"] - p["s"] for p in part), 2)
+
+
+def talk_seconds(product, phrases):
+    """How long a product is talked about: the speech itself, without the pauses between the sentences - which is
+    the length a clip made of the whole talk has."""
+    return seconds_of(talk_of(product, phrases))
+
+
+def plain_long(proj, jobs, under_s):
+    """The long video does not cut a short product into a highlight. `jobs` are copies of the clips that go into it:
+    those of a product that is talked about for less than `under_s` seconds get their phrases in the order they were
+    spoken (nothing is added and nothing is brought back: what the user took out of a clip stays out). A clip
+    whose order the user made by hand ("own_order": a phrase moved, another opening asked for) keeps that order.
+    The clips of the work are left as they are. Returns the jobs whose order this changed."""
+    if not under_s or under_s <= 0:
+        return []
+    ids = by_id(proj)
+    products = {p["pid"]: p for p in ensure_pids(proj)}
+    short = set()
+    for r in product_rows(proj)[0]:
+        if 0 < talk_seconds(products[r["pid"]], proj["phrases"]) < under_s:
+            short.update(c.get("uid") for c in r["clips"])
+    changed = []
+    for job in jobs:
+        if job.get("uid") in short and not job.get("own_order"):
+            spoken = sorted(job["phrases"], key=lambda ph: phrase_range(ph, ids)[0])
+            if any(x is not y for x, y in zip(spoken, job["phrases"])):
+                job["phrases"] = spoken
+                changed.append(job)
+    return changed
+
+
 def product_rows(proj):
     """The products of the video with where they are and which clips sell them:
     [{"n", "name", "price", "note", "flaws", "s", "e" (seconds or None), "clips": [clip, ...]}], and the clips that
@@ -370,6 +417,7 @@ def move_phrase(proj, ci, pi, delta):
         return _row_of(proj, ci, "sub", pi)
     ph[pi], ph[j] = ph[j], ph[pi]
     proj["clips"][ci].pop("rendered", None)
+    proj["clips"][ci]["own_order"] = True  # the user's own order: the long video keeps it (plain_long)
     return _row_of(proj, ci, "sub", j)
 
 
@@ -427,6 +475,11 @@ def undo(proj):
                 ph["s"], ph["e"] = u["s"], u["e"]
             return _row_of(proj, ci, "sub", u["pi"])
         proj["clips"][ci]["phrases"] = u["phrases"]
+        if "own_order" in u:  # a move taken back: the order is whose it was before
+            if u["own_order"]:
+                proj["clips"][ci]["own_order"] = True
+            else:
+                proj["clips"][ci].pop("own_order", None)
         return _row_of(proj, ci, "sub", min(u.get("pi", 0), len(u["phrases"]) - 1))
     raise ValueError("ไม่มีการแก้ไขบนไทม์ไลน์ให้ย้อนกลับ")
 
@@ -498,7 +551,8 @@ def timeline_move(proj, ci, pi, delta):
     phs = proj["clips"][ci]["phrases"]
     if not 0 <= pi + delta < len(phs):
         return _row_of(proj, ci, "sub", pi)
-    _remember(proj, ci, {"kind": "phrases", "pi": pi, "phrases": copy.deepcopy(phs)})
+    _remember(proj, ci, {"kind": "phrases", "pi": pi, "phrases": copy.deepcopy(phs),
+                         "own_order": bool(proj["clips"][ci].get("own_order"))})
     return move_phrase(proj, ci, pi, delta)
 
 
@@ -535,6 +589,7 @@ def add_hook_variants(proj, ci, variants):
         ids = [o["id"] for o in v["opening"]]
         head = [have[o["id"]] if o["id"] in have else {"id": o["id"], "text": o["text"]} for o in v["opening"]]
         c["phrases"] = head + [ph for ph in c["phrases"] if ph.get("id") not in ids]
+        c["own_order"] = True  # an opening the user asked for: the long video keeps it (plain_long)
         c["hook_text"] = v["hook_text"]
         if v.get("post_title"):
             c["post_title"] = v["post_title"]

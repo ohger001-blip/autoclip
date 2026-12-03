@@ -40,7 +40,7 @@ TOOL = {
                         "hook_text": {"type": "string", "description": "On-screen hook shown in the first 3 s, max ~30 Thai chars"},
                         "phrases": {
                             "type": "array",
-                            "description": "Phrases in PLAY order. The first phrase must be a strong hook.",
+                            "description": "Phrases in PLAY order. The first phrase must be a strong hook - except in the whole-talk clip of a short product, which keeps the spoken order.",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -88,15 +88,35 @@ Rules:
   stock list from it. Leave it empty when no flaw was said.
 - When the video presents several products, each clip sells ONE product. Spread the clips over the products:
   give every product one clip before any product gets a second one; if there are more products than clips,
-  pick the products with the strongest material."""
+  pick the products with the strongest material.
+- Exception, short products: a product that the task calls too short to be cut into a highlight gets its whole
+  talk as its clip, in the order it was spoken. The rules above about the opening phrase, reordering, retakes and
+  the duration target do not apply to such a clip."""
+
+PLAIN_UNDER_S = 30  # the setting "plain_under_s" when nothing else is given (config.py)
 
 
-def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syllables=6, glossary_note=""):
+def _plain_rule(under_s):
+    """The part of the task that keeps a short product whole (the program makes sure of it afterwards: plain_short)."""
+    if not under_s or under_s <= 0:
+        return ""
+    return (
+        "Short products are not cut into highlights. For every product add up the durations of the phrases in which "
+        f"the reviewer talks about it (from its first_id to its last_id). When that is LESS than {under_s:g} seconds, the "
+        "product gets at most ONE clip and that clip is its whole talk: every one of those phrases, in the order they "
+        "were spoken - no phrase moved to the front, none left out, whatever the duration target says. Its hook is "
+        "the on-screen hook_text. Choose, reorder and shorten only for products that are talked about for "
+        f"{under_s:g} seconds or more. A short product never gets a second clip: rather make fewer clips than asked for.\n")
+
+
+def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syllables=6, glossary_note="",
+                 plain_under_s=PLAIN_UNDER_S):
     lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
     user = (
         f"Product context from the seller (may be empty): {context or '-'}\n\n"
         f"Make {n_clips} clips, each {min_s}-{max_s} seconds long.\n"
-        f"Subtitle lines: about {syllables} Thai syllables each.\n"
+        + _plain_rule(plain_under_s)
+        + f"Subtitle lines: about {syllables} Thai syllables each.\n"
         + (glossary_note + "\n" if glossary_note else "")
         + f"\nTranscript phrases:\n{lines}"
     )
@@ -106,12 +126,78 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syll
 
     by_id = {p["id"]: p for p in phrases}
     clips = _clean_clips(data, by_id, syllables)
-    log(f"Claude เลือกได้ {len(clips)} คลิป: " + ", ".join(f"{c.get('title', '')} ({c['duration']}s)" for c in clips))
     products = clean_products(data.get("products"), by_id)
+    whole = plain_short(clips, products, phrases, plain_under_s, syllables)
+    log(f"Claude เลือกได้ {len(clips)} คลิป: " + ", ".join(f"{c.get('title', '')} ({c['duration']}s)" for c in clips))
     if products:
         log(f"พบสินค้า {len(products)} รายการ: " + ", ".join(
             p["name"] + (f" ({p['price']})" if p["price"] else "") for p in products))
+    if whole:
+        log(plain_note(whole, plain_under_s))
     return {"product": data.get("product", ""), "clips": clips, "products": products}
+
+
+def plain_note(whole, under_s):
+    """One line for the user about the products that were kept whole: [(name, seconds of talk)]."""
+    return (f"สินค้าที่พูดถึงไม่ถึง {under_s:g} วินาที ไม่ตัดไฮไลท์ ใช้ทั้งช่วงตามลำดับที่พูด: "
+            + ", ".join(f"{name} ({int(sec)} วิ)" for name, sec in whole))
+
+
+def plain_short(clips, products, phrases, under_s=PLAIN_UNDER_S, syllables=6, every=None):
+    """A product that is talked about for less than `under_s` seconds is not cut into a highlight: its clip becomes
+    the whole talk in the order it was spoken - nothing left out, nothing moved to the front - and it gets that
+    one clip only. Clips of products that are talked about for longer stay as Claude cut them.
+
+    A clip belongs to the product it names, else to the one most of its phrases lie in (as in the product list of
+    tab ②). What Claude put into the clip stays in it; added are the phrases of the product's own range that it
+    left out - but not one that lies in another product's range as well (`every`: all the products of the video,
+    when `products` are only some of them).
+
+    Changes `clips` in place. Returns [(product name, seconds of its talk)] of the products this was done for.
+    """
+    from project import seconds_of, talk_of
+
+    if not under_s or under_s <= 0:
+        return []
+    by_id = {p["id"]: p for p in phrases}
+    talks = [talk_of(p, phrases) for p in products]
+    claims = {}
+    for p in (every if every is not None else products):
+        for ph in talk_of(p, phrases):
+            claims[ph["id"]] = claims.get(ph["id"], 0) + 1
+    owner = {}  # index of the clip -> index of its product
+    for ci, c in enumerate(clips):
+        hit = next((pi for pi, p in enumerate(products) if _flat(p.get("name")) and _flat(p["name"]) == _flat(c.get("product"))), None)
+        if hit is None:
+            best = 0
+            for pi, part in enumerate(talks):
+                inside = {ph["id"] for ph in part}
+                k = sum(1 for ph in c["phrases"] if ph["id"] in inside)
+                if k > best:
+                    best, hit = k, pi
+            if hit is not None and best * 2 < len(c["phrases"]):
+                hit = None
+        if hit is not None:
+            owner[ci] = hit
+    done, drop = [], []
+    for pi, p in enumerate(products):
+        sec = seconds_of(talks[pi])
+        mine = [ci for ci in sorted(owner) if owner[ci] == pi]
+        if not mine or not 0 < sec < under_s:
+            continue
+        clip = clips[mine[0]]
+        have = {}
+        for ph in clip["phrases"]:
+            have.setdefault(ph["id"], ph)
+        ids = set(have) | {ph["id"] for ph in talks[pi] if claims.get(ph["id"], 0) <= 1}
+        clip["phrases"] = [have[i] if i in have else {"id": i, "text": _fix_breaks(by_id[i]["text"].strip(), syllables)}
+                           for i in sorted(ids, key=lambda i: (by_id[i]["s"], by_id[i]["e"]))]
+        clip["duration"] = round(sum(by_id[ph["id"]]["e"] - by_id[ph["id"]]["s"] for ph in clip["phrases"]), 1)
+        drop += mine[1:]  # the whole talk once is all there is to show of it
+        done.append((p["name"], sec))
+    for ci in sorted(drop, reverse=True):
+        del clips[ci]
+    return done
 
 
 def clean_products(raw, by_id):
@@ -159,19 +245,29 @@ def _flat(name):
     return "".join(str(name or "").lower().split())
 
 
-def product_clips(phrases, products, min_s, max_s, context, model, log=print, syllables=6, glossary_note=""):
+def product_clips(phrases, products, min_s, max_s, context, model, log=print, syllables=6, glossary_note="",
+                  plain_under_s=PLAIN_UNDER_S, every=None):
     """One clip for each of the given products of a video that presents several.
 
     products: [{"name", "price", "first_id", "last_id"}]. Returns the usable clips; each names its "product"
-    exactly as in the list.
+    exactly as in the list. A product that is talked about for less than `plain_under_s` seconds gets its whole
+    talk in the order it was spoken (plain_short); `every`: all the products of the video, so that a phrase which
+    another product claims as well is not pulled into the clip.
     """
+    from project import seconds_of, talk_of
+
     by_id = {p["id"]: p for p in phrases}
     lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
-    want = []
+    want, short = [], 0
     for n, p in enumerate(products, 1):
-        where = (f"phrases [{p['first_id']}] to [{p['last_id']}]"
-                 if p.get("first_id") in by_id and p.get("last_id") in by_id else "find it in the transcript")
-        want.append(f"{n}. {p['name']} - {where}" + (f", price as spoken: {p['price']}" if p.get("price") else ""))
+        part = talk_of(p, phrases)
+        where = f"phrases [{p['first_id']}] to [{p['last_id']}]" if part else "find it in the transcript"
+        line = f"{n}. {p['name']} - {where}" + (f", price as spoken: {p['price']}" if p.get("price") else "")
+        sec = seconds_of(part)
+        if plain_under_s and 0 < sec < plain_under_s:
+            short += 1
+            line += f" - SHORT ({sec:.1f}s of talk): the clip is ALL of these phrases, in spoken order"
+        want.append(line)
     user = (
         f"Product context from the seller (may be empty): {context or '-'}\n\n"
         f"This video presents several products. Make exactly {len(products)} clip(s): ONE clip for EACH product "
@@ -179,7 +275,11 @@ def product_clips(phrases, products, min_s, max_s, context, model, log=print, sy
         "Build every clip from the phrases where the reviewer talks about that product (normally inside the range "
         "given); do not mix other products in. If a product has less material than the minimum length, make its "
         "clip as long as its own material allows instead of padding it.\n"
-        "Set each clip's \"product\" to the product name exactly as written above. Leave \"products\" an empty list.\n"
+        + ("A product marked SHORT is not cut into a highlight: its clip is every phrase of its range in the order "
+           "they were spoken - no phrase moved to the front, none left out, whatever the duration target says. Its "
+           "hook is the on-screen hook_text. Choose, reorder and shorten only for the products that are not marked.\n"
+           if short else "")
+        + "Set each clip's \"product\" to the product name exactly as written above. Leave \"products\" an empty list.\n"
         f"Subtitle lines: about {syllables} Thai syllables each.\n"
         + (glossary_note + "\n" if glossary_note else "")
         + f"\nTranscript phrases:\n{lines}"
@@ -194,6 +294,9 @@ def product_clips(phrases, products, min_s, max_s, context, model, log=print, sy
             hit = names[i]  # same count, same order: the clip belongs to the product in that place
         if hit is not None:
             c["product"] = hit
+    whole = plain_short(clips, products, phrases, plain_under_s, syllables, every)
+    if whole:
+        log(plain_note(whole, plain_under_s))
     return clips
 
 

@@ -10,7 +10,7 @@ import time
 
 import glossary
 import project
-from config import APP_DIR, STYLE_KEYS
+from config import APP_DIR, STYLE_KEYS, plain_under
 
 
 def sig(clip, style):
@@ -43,7 +43,8 @@ def analyze(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None):
         raise RuntimeError("ไม่พบเสียงพูดในวิดีโอนี้")
     progress(0.88, "Claude กำลังเลือกท่อนไฮไลท์…")
     sel = highlight.select_clips(phrases, int(n_clips), int(min_s), int(max_s), context, cfg["claude_model"], log,
-                                 syllables=int(cfg.get("caption_syllables", 6)), glossary_note=glossary.claude_note(g))
+                                 syllables=int(cfg.get("caption_syllables", 6)), glossary_note=glossary.claude_note(g),
+                                 plain_under_s=plain_under(cfg))
     if not sel["clips"]:
         raise RuntimeError("Claude ไม่ได้เลือกคลิปใดเลย ลองเปลี่ยนความยาวหรือจำนวนคลิป")
     glossary.fix_clips(sel["clips"], g)
