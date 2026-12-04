@@ -53,8 +53,16 @@ DEFAULTS = {
     # anybody asking for it in tab ② (and so does a video from the watched folder). None = not chosen yet, which
     # counts as yes - see split_wanted
     "clip_split": None,
+    # Tab ①, the choice above the button: the cutting style - what kind of clip an analysis makes. "sell" = a clip
+    # that sells a product (the strongest line first; what the program always did), "vlog" = the viewer comes along
+    # (everything in the order it happened), "story" = one story told to its end (see highlight.py). A video from
+    # the watched folder is cut in the same style (clip_mode)
+    "clip_mode": "sell",
+    # The number of clips and their length for the two other styles: every style keeps its own (clip_plan)
+    "vlog_count": 1, "vlog_min_s": 30, "vlog_max_s": 60,
+    "story_count": 1, "story_min_s": 40, "story_max_s": 90,
     # Hot folder (e.g. one synced with Google Drive): videos dropped there are cut and rendered on their own, the
-    # way tab ① is set (clip_plan, split_wanted)
+    # way tab ① is set (clip_mode, clip_plan, split_wanted)
     "watch_folder": "", "watch_on": False, "watch_awake": True,
     # Inserts: product pictures / B-roll shown over the talking head on chosen subtitle rows (the voice goes on)
     "media_mode": "full",        # full = cut to the picture | card = floating card, the speaker stays visible
@@ -144,10 +152,40 @@ CLIP_MIN_S = (10, 90)
 CLIP_MAX_S = (15, 120)
 
 
-def clip_plan(cfg):
-    """(clips, shortest, longest): how many clips an analysis asks for and how long they may be, as set in tab ①.
-    Whole numbers inside the limits of its sliders, the shorter length first; a setting that is no usable number
-    counts as its default."""
+# The cutting styles, in the order the screen offers them, and what the screen calls them
+CLIP_MODES = ("sell", "vlog", "story")
+MODE_NAMES = {"sell": "ขายของ", "vlog": "Vlog", "story": "Story Telling"}
+# a few words about each: what the style does with a video - shown wherever the style is chosen (PC and phone)
+MODE_WORDS = {"sell": "เปิดด้วยประโยคเด็ด ชวนกดตะกร้า", "vlog": "พาไปดูตามเหตุการณ์จริง",
+              "story": "เล่าเป็นเรื่องให้อยากดูจนจบ"}
+# the settings that hold (clips, shortest clip, longest clip) of each style
+PLAN_KEYS = {"sell": ("clip_count", "clip_min_s", "clip_max_s"),
+             "vlog": ("vlog_count", "vlog_min_s", "vlog_max_s"),
+             "story": ("story_count", "story_min_s", "story_max_s")}
+
+
+def mode_of(thing):
+    """The cutting style of a work or of a clip (its "mode"), or the style a name stands for. What has none -
+    every work from before v1.28, and every clip that was cut for one product - was cut to sell."""
+    m = thing.get("mode") if isinstance(thing, dict) else thing
+    return m if isinstance(m, str) and m in CLIP_MODES else "sell"
+
+
+def clip_mode(cfg):
+    """The cutting style chosen in tab ① (the setting "clip_mode"); what is no style counts as selling."""
+    return mode_of(cfg.get("clip_mode"))
+
+
+def style_name(mode):
+    """A cutting style as it is named inside a sentence: "สไตล์ขายของ", "สไตล์ Vlog", "สไตล์ Story Telling"."""
+    name = MODE_NAMES[mode_of(mode)]
+    return "สไตล์" + ("" if name[:1] > "z" else " ") + name
+
+
+def clip_plan(cfg, mode=None):
+    """(clips, shortest, longest): how many clips an analysis asks for and how long they may be, as set in tab ①
+    for the cutting style `mode` (None = the style that is chosen there). Whole numbers inside the limits of the
+    sliders, the shorter length first; a setting that is no usable number counts as its default."""
     import math
 
     def num(key, lo, hi):
@@ -159,31 +197,48 @@ def clip_plan(cfg):
             v = DEFAULTS[key]
         return int(min(max(round(v), lo), hi))
 
-    lo, hi = sorted((num("clip_min_s", *CLIP_MIN_S), num("clip_max_s", *CLIP_MAX_S)))
-    return num("clip_count", *CLIP_COUNT), lo, hi
+    count, shortest, longest = PLAN_KEYS[clip_mode(cfg) if mode is None else mode_of(mode)]
+    lo, hi = sorted((num(shortest, *CLIP_MIN_S), num(longest, *CLIP_MAX_S)))
+    return num(count, *CLIP_COUNT), lo, hi
 
 
 def split_wanted(cfg):
     """Does a video that shows several products get a clip for every product by itself? The tick box of tab ①
     ("clip_split"); a video from the watched folder follows it too. Where it was never set, what v1.26.0's tick box
-    for the folder alone said ("watch_split") stands - and without that, yes."""
+    for the folder alone said ("watch_split") stands - and without that, yes. (It is asked for clips that sell:
+    the other cutting styles do not cut by product - see splits.)"""
     v = cfg.get("clip_split")
     if v is None:
         v = cfg.get("watch_split", True)
     return bool(v)
 
 
-def plan_words(cfg, short=False):
-    """How a video is cut, in a few words for the screen: the line in tab ⑥ and - `short`, the seconds abbreviated,
-    so that it stays on one line in a column of a 1366px window - the heading of the box in tab ①."""
-    n, lo, hi = clip_plan(cfg)
+def splits(cfg, mode=None):
+    """Will an analysis in the cutting style `mode` (None = the one chosen in tab ①) cut a clip for every product
+    by itself? Only the selling style does, and only while its tick box says so: a vlog follows the day and a
+    story follows its plot, whatever products come up on the way."""
+    return (clip_mode(cfg) if mode is None else mode_of(mode)) == "sell" and split_wanted(cfg)
+
+
+def plan_words(cfg, short=False, mode=None):
+    """How many clips a video is cut into and how long they are, in a few words for the screen (for the cutting
+    style `mode`; None = the one chosen in tab ①): part of the line in tab ⑥ and - `short`, the seconds
+    abbreviated, so that it stays on one line in a column of a 1366px window - the heading of the box in tab ①."""
+    mode = clip_mode(cfg) if mode is None else mode_of(mode)
+    n, lo, hi = clip_plan(cfg, mode)
     span = f"ยาว {lo}–{hi} {'วิ' if short else 'วินาที'}"
-    if not split_wanted(cfg):
+    if not splits(cfg, mode):
         return f"{n} คลิป {span}"
     # a clip for every product: the number of clips then counts for a video that shows one product only - and
     # with 1 it says nothing new (one product, one clip)
     one = f" (วิดีโอสินค้าเดียว {n} คลิป)" if n > 1 else ""
     return f"สินค้าละคลิป{one} {span}"
+
+
+def cut_words(cfg, short=False):
+    """The cutting style that is chosen and its numbers in one line, e.g. "สไตล์ Vlog · 1 คลิป ยาว 30–60 วินาที":
+    how a video that comes in without the screen is cut."""
+    return f"{style_name(clip_mode(cfg))} · {plan_words(cfg, short)}"
 
 
 def load_settings():

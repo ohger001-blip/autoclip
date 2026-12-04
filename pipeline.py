@@ -10,7 +10,7 @@ import time
 
 import glossary
 import project
-from config import APP_DIR, STYLE_KEYS, plain_under
+from config import APP_DIR, MODE_NAMES, STYLE_KEYS, mode_of, plain_under
 
 
 def sig(clip, style):
@@ -23,12 +23,14 @@ def sig(clip, style):
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
-def analyze(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None):
-    """Transcribe, let Claude pick the clips, save as a new project. Raises RuntimeError with a Thai message."""
+def analyze(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None, mode="sell"):
+    """Transcribe, let Claude cut the clips in the cutting style `mode` (config.CLIP_MODES), save as a new project.
+    Raises RuntimeError with a Thai message."""
     import highlight
     import transcribe as tr
 
     progress = progress or (lambda frac, desc="": None)
+    mode = mode_of(mode)
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("ไม่พบ ANTHROPIC_API_KEY ในไฟล์ .env บนคอม")
     if min_s > max_s:
@@ -41,15 +43,16 @@ def analyze(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None):
     phrases = tr.build_phrases(words)
     if not phrases:
         raise RuntimeError("ไม่พบเสียงพูดในวิดีโอนี้")
-    progress(0.88, "Claude กำลังเลือกท่อนไฮไลท์…")
+    progress(0.88, "Claude กำลังเลือกท่อนไฮไลท์…" if mode == "sell" else f"Claude กำลังตัดคลิปแบบ {MODE_NAMES[mode]}…")
     sel = highlight.select_clips(phrases, int(n_clips), int(min_s), int(max_s), context, cfg["claude_model"], log,
                                  syllables=int(cfg.get("caption_syllables", 6)), glossary_note=glossary.claude_note(g),
-                                 plain_under_s=plain_under(cfg))
+                                 plain_under_s=plain_under(cfg), mode=mode)
     if not sel["clips"]:
         raise RuntimeError("Claude ไม่ได้เลือกคลิปใดเลย ลองเปลี่ยนความยาวหรือจำนวนคลิป")
     glossary.fix_clips(sel["clips"], g)
     glossary.fix_products(sel.get("products"), g)
-    proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""), sel.get("products"))
+    proj = project.new_project(src, context, phrases, sel["clips"], sel.get("product", ""), sel.get("products"),
+                               mode=mode)
     import timeline
 
     if timeline.ensure_onsets(proj):  # where the voice really starts in each phrase
@@ -150,13 +153,16 @@ def split_rest(proj, min_s, max_s, cfg, log=print, progress=None, how=SPLIT_HOW)
     return added, f"สินค้าที่ยังไม่ได้คลิปของตัวเอง: {', '.join(left)} ({why}) → {how}"
 
 
-def run(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None, split=False, note=None):
-    """analyze + render_all; with `split`, a video that shows several products gets a clip for each product that has
-    none (split_rest) before the rendering. progress(fraction 0..1, text); note(text) is told what the user should
-    know about the outcome. Returns (project, clips rendered)."""
+def run(src, context, n_clips, min_s, max_s, cfg, log=print, progress=None, split=False, note=None, mode="sell"):
+    """analyze + render_all, in the cutting style `mode`; with `split`, a video that shows several products gets a
+    clip for each product that has none (split_rest) before the rendering - in the selling style only: the other
+    styles do not cut by product. progress(fraction 0..1, text); note(text) is told what the user should know about
+    the outcome. Returns (project, clips rendered)."""
     progress = progress or (lambda frac, desc="": None)
+    mode = mode_of(mode)
+    split = bool(split) and mode == "sell"
     cut = 0.47 if split else 0.55  # how much of the bar the analysis gets
-    proj = analyze(src, context, n_clips, min_s, max_s, cfg, log, lambda f, d="": progress(cut * f, d))
+    proj = analyze(src, context, n_clips, min_s, max_s, cfg, log, lambda f, d="": progress(cut * f, d), mode=mode)
     if split:
         try:
             told = split_rest(proj, min_s, max_s, cfg, log, lambda f, d="": progress(cut + (0.55 - cut) * f, d))[1]

@@ -27,14 +27,14 @@ import urllib.parse
 import accounts
 import net
 import project
-from config import APP_DIR, load_settings
+from config import APP_DIR, load_settings, mode_of
 
 PORT = 8787
 # Inside Gradio's upload folder, so the PC screen can open these files without making another copy.
 UPLOAD_DIR = os.path.join(APP_DIR, "cache", "uploads", "phone")
 MAX_BYTES = 20 * 1024 ** 3   # largest video accepted from a phone
 MAX_CHUNK = 40 * 1024 ** 2   # largest piece accepted in one request (the page sends 8 MB pieces)
-LENGTHS = {"short": (15, 30), "mid": (20, 45), "long": (40, 90)}
+LENGTHS = {"short": (15, 30), "mid": (20, 45), "midlong": (30, 60), "long": (40, 90)}
 _state = {"server": None, "key": None, "port": None}
 _lock = threading.Lock()
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')  # nothing that could step out of the outputs folder
@@ -231,18 +231,20 @@ def received(upload_id):
         return 0
 
 
-def add_job(upload_id, context="", clips=4, length="mid", auto=True):
-    """Queue a finished upload for cutting (auto) or leave it for the PC screen. Returns the job."""
+def add_job(upload_id, context="", clips=4, length="mid", auto=True, mode="sell"):
+    """Queue a finished upload for cutting (auto) in the cutting style `mode`, or leave it for the PC screen.
+    Returns the job."""
     up = _uploads.get(upload_id)
     if not up or not up["file"]:
         raise Refused("ไฟล์ยังส่งไม่ครบ", 409)
-    job = enqueue(up["name"], up["file"], context, min(int(clips or 4), 8), length, auto)  # the page offers up to 8
+    job = enqueue(up["name"], up["file"], context, min(int(clips or 4), 8), length, auto,  # the page offers up to 8
+                  mode=mode)
     _uploads.pop(upload_id, None)
     return job
 
 
 def enqueue(name, path, context="", clips=4, length="mid", auto=True, fetch=None, on_start=None, on_done=None,
-            origin="phone", span=None, split=False):
+            origin="phone", span=None, split=False, mode="sell"):
     """Add a video to the work queue (one is cut at a time). Returns the job.
 
     fetch:    a file to copy to `path` first (a video waiting in a synced folder);
@@ -250,7 +252,8 @@ def enqueue(name, path, context="", clips=4, length="mid", auto=True, fetch=None
     on_done:  called as on_done(job, project or None, error or None) when the job has ended;
     origin:   where it came from - "phone" (the phone page) or "drive" (the watched folder);
     span:     (shortest, longest) clip in seconds, instead of one of the LENGTHS;
-    split:    a video that shows several products - each product that has no clip yet gets one (pipeline.run).
+    split:    a video that shows several products - each product that has no clip yet gets one (pipeline.run);
+    mode:     the cutting style (config.CLIP_MODES; what is no style counts as selling).
     job["notes"] collects what the user should know about the outcome.
     """
     lo, hi = span or LENGTHS.get(length, LENGTHS["mid"])
@@ -258,7 +261,7 @@ def enqueue(name, path, context="", clips=4, length="mid", auto=True, fetch=None
            "n": min(max(int(clips or 4), 1), 12), "min": lo, "max": hi, "auto": bool(auto), "at": time.time(),
            "state": "queued" if auto else "saved", "status": "", "progress": 0.0, "project": None, "clips": 0,
            "fetch": fetch, "on_start": on_start, "on_done": on_done, "origin": origin, "split": bool(split),
-           "notes": []}
+           "mode": mode_of(mode), "notes": []}
     _jobs.append(job)
     del _jobs[:-20]
     if auto:
@@ -336,7 +339,7 @@ def _run(job):
             _fetch(job)
         proj, done = pipeline.run(job["path"], job["context"], job["n"], job["min"], job["max"],
                                   load_settings(), log, progress, split=job.get("split", False),
-                                  note=job["notes"].append)
+                                  note=job["notes"].append, mode=job.get("mode", "sell"))
         job.update(state="done", progress=1.0, clips=done, project=proj["name"], status="")
         log(f"เสร็จ {done} คลิป → {proj['dir']}")
         if os.path.abspath(proj["src"]) != os.path.abspath(job["path"]):
@@ -477,6 +480,7 @@ font-weight:600;padding:13px 6px;border-radius:10px;border:0;text-decoration:non
 .empty{padding:40px 20px;text-align:center;color:#aab2c0;line-height:1.7}
 input[type=file],textarea,select{width:100%;box-sizing:border-box;font-family:inherit;font-size:16px;color:#eee;
 background:#12141a;border:1px solid #2e3440;border-radius:8px;padding:10px;margin:0 0 8px}
+#mtip{margin:-4px 2px 8px}
 label.chk{display:flex;gap:8px;align-items:center;font-size:15px;margin:2px 0 4px}
 label.chk input{width:20px;height:20px}
 .bar{height:8px;background:#2e3440;border-radius:4px;overflow:hidden;margin:8px 0 4px}
@@ -493,10 +497,15 @@ label.chk input{width:20px;height:20px}
 <div class="card" id="send"><div class="name">ส่งวิดีโอให้คอมตัดคลิป</div>
 <input type="file" id="f" accept="video/*" multiple>
 <textarea id="ctx" rows="2" placeholder="ข้อมูลสินค้า เช่น ชื่อ ราคา โปร (ไม่ใส่ก็ได้ แต่ช่วยให้ซับแม่นขึ้น)"></textarea>
-<div class="row"><select id="n"><option value="2">2 คลิป</option><option value="3">3 คลิป</option>
-<option value="4" selected>4 คลิป</option><option value="6">6 คลิป</option><option value="8">8 คลิป</option></select>
+<select id="mode"><option value="sell" selected>🛒 สไตล์ขายของ</option>
+<option value="vlog">🎒 สไตล์ Vlog</option>
+<option value="story">📖 สไตล์ Story Telling</option></select>
+<div class="tip" id="mtip"></div>
+<div class="row"><select id="n"><option value="1">1 คลิป</option><option value="2">2 คลิป</option>
+<option value="3">3 คลิป</option><option value="4" selected>4 คลิป</option><option value="6">6 คลิป</option>
+<option value="8">8 คลิป</option></select>
 <select id="len"><option value="short">คลิปละ 15–30 วิ</option><option value="mid" selected>คลิปละ 20–45 วิ</option>
-<option value="long">คลิปละ 40–90 วิ</option></select></div>
+<option value="midlong">คลิปละ 30–60 วิ</option><option value="long">คลิปละ 40–90 วิ</option></select></div>
 <label class="chk"><input type="checkbox" id="auto" checked> ตัดและเรนเดอร์ให้เสร็จเอง</label>
 <div class="tip">ใช้สไตล์ซับล่าสุดที่ตั้งไว้บนคอม · ถ้าไม่ติ๊ก ไฟล์จะไปรอที่แท็บ ① บนคอม ให้คุณตรวจซับเองก่อน</div>
 <div style="height:10px"></div>
@@ -530,8 +539,28 @@ function post(url, body, onprog){ return new Promise(function(res, rej){
   x.send(body); }); }
 function answer(x){ try { return JSON.parse(x.responseText); } catch (e) { return {}; } }
 function getJSON(url){ return fetch(url, {cache: 'no-store'}).then(function(r){ return r.json(); }); }
-try { ['n', 'len'].forEach(function(k){ var v = localStorage.getItem('ac_' + k); if (v) $(k).value = v; });
+// Every cutting style keeps its own number and length of clips on this phone; what each starts with:
+var START = {sell: {n: '4', len: 'mid'}, vlog: {n: '1', len: 'midlong'}, story: {n: '1', len: 'long'}};
+function slot(k, m){ return 'ac_' + k + (m == 'sell' ? '' : '_' + m); }  // selling keeps the names it always had
+// ... the line under the style says what it does (config.MODE_WORDS), and the box above asks what the video is
+// about in the words of the style
+var WORDS = {sell: 'เปิดด้วยประโยคเด็ด ชวนกดตะกร้า', vlog: 'พาไปดูตามเหตุการณ์จริง',
+             story: 'เล่าเป็นเรื่องให้อยากดูจนจบ'};
+var ASK = {sell: 'ข้อมูลสินค้า เช่น ชื่อ ราคา โปร (ไม่ใส่ก็ได้ แต่ช่วยให้ซับแม่นขึ้น)',
+           vlog: 'พาไปไหน ทำอะไร เช่น เดินตลาดนัดคลองถม (ไม่ใส่ก็ได้ แต่ช่วยให้ซับแม่นขึ้น)',
+           story: 'เล่าเรื่องอะไร เช่น โดนโกงตอนเริ่มขายของ (ไม่ใส่ก็ได้ แต่ช่วยให้ซับแม่นขึ้น)'};
+function recall(m){ $('ctx').placeholder = ASK[m]; $('mtip').textContent = WORDS[m];
+  ['n', 'len'].forEach(function(k){
+  var v = null; try { v = localStorage.getItem(slot(k, m)); } catch (e) {}
+  $(k).value = v || START[m][k]; if ($(k).selectedIndex < 0) $(k).value = START[m][k]; }); }
+function keep(){ var m = $('mode').value;
+  try { localStorage.setItem('ac_mode', m); localStorage.setItem(slot('n', m), $('n').value);
+        localStorage.setItem(slot('len', m), $('len').value); } catch (e) {} }
+try { var m0 = localStorage.getItem('ac_mode'); if (m0 && START[m0]) $('mode').value = m0;
   if (localStorage.getItem('ac_auto') === '0') $('auto').checked = false; } catch (e) {}
+recall($('mode').value);
+$('mode').onchange = function(){ recall(this.value); keep(); };
+$('n').onchange = $('len').onchange = keep;
 
 async function sendOne(file, opts, show){
   var id = rid(), off = 0, fails = 0, jumps = 0;
@@ -548,7 +577,8 @@ async function sendOne(file, opts, show){
     try { off = (await getJSON('up?id=' + id)).offset; } catch (e) {}
   }
   var r = await fetch('job', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({id: id, context: opts.ctx, clips: opts.n, length: opts.len, auto: opts.auto})});
+    body: JSON.stringify({id: id, context: opts.ctx, clips: opts.n, length: opts.len, auto: opts.auto,
+                          mode: opts.mode})});
   var d = {}; try { d = await r.json(); } catch (e) {}
   if (!r.ok) throw new Error(d.error || 'คอมรับไฟล์แล้วแต่เริ่มงานไม่ได้');
 }
@@ -557,9 +587,10 @@ async function sendFiles(){
   var files = Array.prototype.slice.call($('f').files || []);
   if (busy) return;
   if (!files.length) { $('msg').innerHTML = '<span class="bad">เลือกวิดีโอก่อน</span>'; return; }
-  var opts = {ctx: $('ctx').value, n: +$('n').value, len: $('len').value, auto: $('auto').checked};
-  try { localStorage.setItem('ac_n', opts.n); localStorage.setItem('ac_len', opts.len);
-        localStorage.setItem('ac_auto', opts.auto ? '1' : '0'); } catch (e) {}
+  var opts = {ctx: $('ctx').value, n: +$('n').value, len: $('len').value, auto: $('auto').checked,
+              mode: $('mode').value};
+  keep();
+  try { localStorage.setItem('ac_auto', opts.auto ? '1' : '0'); } catch (e) {}
   busy = true; $('go').disabled = true; $('prog').style.display = ''; $('msg').textContent = '';
   try {
     for (var i = 0; i < files.length; i++) {
@@ -740,7 +771,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise Refused("คำขอไม่ถูกต้อง")
                 d = json.loads(read(length).decode("utf-8"))
                 job = add_job(str(d.get("id", "")), d.get("context", ""), d.get("clips", 4), d.get("length", "mid"),
-                              d.get("auto", True))
+                              d.get("auto", True), d.get("mode", "sell"))
                 return self._json(200, {"job": job["id"]})
             return self._bytes(404, b"not found", "text/plain")
         except Refused as e:

@@ -11,7 +11,7 @@ import subprocess
 import time
 import unicodedata
 
-from config import APP_DIR
+from config import APP_DIR, MODE_NAMES, mode_of
 
 OUT_ROOT = os.path.join(APP_DIR, "outputs")
 FILE = "project.json"
@@ -68,7 +68,9 @@ def _adopt_source(src, folder):
         return src  # e.g. disk full: keep using the uploaded file where it is
 
 
-def new_project(src, context, phrases, clips, product="", products=None):
+def new_project(src, context, phrases, clips, product="", products=None, mode="sell"):
+    """A new work of the video `src`, saved. `mode`: the cutting style its analysis was asked for (config.mode_of
+    reads it back; a work that was cut to sell says nothing, like every work from before v1.28)."""
     stem = os.path.splitext(os.path.basename(src))[0]
     name = f"{safe_name(stem)}_{time.strftime('%Y%m%d-%H%M%S')}"
     folder = os.path.join(OUT_ROOT, name)
@@ -76,6 +78,8 @@ def new_project(src, context, phrases, clips, product="", products=None):
     proj = {"v": 2, "name": name, "dir": folder, "src_name": os.path.basename(src), "context": context or "",
             "product": product or "", "created": time.time(), "phrases": phrases, "clips": [], "next_uid": 1,
             "media": [], "posts": {}, "products": products or []}
+    if mode_of(mode) != "sell":
+        proj["mode"] = mode_of(mode)
     proj["src"] = _adopt_source(src, folder)
     for c in clips:
         add_clip(proj, c)
@@ -138,7 +142,7 @@ def load(folder):
 
 
 def list_projects(limit=60):
-    """[(label, folder)] newest first."""
+    """[(label, folder)] newest first. A work that was cut as a vlog or a story says so in its label."""
     out = []
     if not os.path.isdir(OUT_ROOT):
         return out
@@ -155,10 +159,11 @@ def list_projects(limit=60):
                 d = json.load(f)
             n, done = len(d.get("clips", [])), sum(1 for c in d.get("clips", []) if c.get("rendered"))
             title = d.get("src_name") or name
+            kind = "" if mode_of(d) == "sell" else MODE_NAMES[mode_of(d)] + " · "
         except Exception:
             continue
         when = time.strftime("%d/%m %H:%M", time.localtime(mt))
-        res.append((f"{title} · {n} คลิป (เรนเดอร์แล้ว {done}) · แก้ล่าสุด {when}", folder))
+        res.append((f"{title} · {kind}{n} คลิป (เรนเดอร์แล้ว {done}) · แก้ล่าสุด {when}", folder))
     return res
 
 
@@ -241,8 +246,9 @@ def plain_long(proj, jobs, under_s):
     """The long video does not cut a short product into a highlight. `jobs` are copies of the clips that go into it:
     those of a product that is talked about for less than `under_s` seconds get their phrases in the order they were
     spoken (nothing is added and nothing is brought back: what the user took out of a clip stays out). A clip
-    whose order the user made by hand ("own_order": a phrase moved, another opening asked for) keeps that order.
-    The clips of the work are left as they are. Returns the jobs whose order this changed."""
+    whose order the user made by hand ("own_order": a phrase moved, another opening asked for) keeps that order,
+    and so does a clip that was not cut to sell: a vlog clip is in spoken order anyway, and a story keeps its
+    opening. The clips of the work are left as they are. Returns the jobs whose order this changed."""
     if not under_s or under_s <= 0:
         return []
     ids = by_id(proj)
@@ -253,7 +259,7 @@ def plain_long(proj, jobs, under_s):
             short.update(c.get("uid") for c in r["clips"])
     changed = []
     for job in jobs:
-        if job.get("uid") in short and not job.get("own_order"):
+        if job.get("uid") in short and not job.get("own_order") and mode_of(job) == "sell":
             spoken = sorted(job["phrases"], key=lambda ph: phrase_range(ph, ids)[0])
             if any(x is not y for x, y in zip(spoken, job["phrases"])):
                 job["phrases"] = spoken
@@ -264,7 +270,9 @@ def plain_long(proj, jobs, under_s):
 def product_rows(proj):
     """The products of the video with where they are and which clips sell them:
     [{"n", "name", "price", "note", "flaws", "s", "e" (seconds or None), "clips": [clip, ...]}], and the clips that
-    belong to no product. A clip goes to the product it names, else to the one most of its phrases lie in."""
+    belong to no product. A clip goes to the product it names, else - a clip that was cut to sell - to the one most
+    of its phrases lie in. A vlog or a story is a product's clip only when it names it: a part of the day that
+    happens to pass a product does not sell it."""
     ids = by_id(proj)
     rows = []
     for n, p in enumerate(ensure_pids(proj), 1):
@@ -275,7 +283,7 @@ def product_rows(proj):
     rest = []
     for c in proj.get("clips", []):
         hit = next((r for r in rows if _same_name(r["name"], c.get("product"))), None)
-        if hit is None:
+        if hit is None and mode_of(c) == "sell":
             best = 0
             for r in rows:
                 if r["s"] is None:
@@ -577,8 +585,14 @@ def add_hook_variants(proj, ci, variants):
     Each variant: {"style", "hook_text", "opening": [{"id", "text"}], "post_title"}. An opening phrase that is
     already in the clip is moved to the front as it is (the user's text, cut points and insert stay); a new one
     is added with the given text. Returns the indexes of the new clips.
+
+    A storytelling clip has one opening only: the phrases that were its opening go back to where they belong in
+    the story, which runs in the order it was told after the new opening (unless the user made its order by
+    hand - "own_order" - then it stays as they made it).
     """
     src = proj["clips"][ci]
+    retell = mode_of(src) == "story" and not src.get("own_order")
+    ids_all = by_id(proj)
     base = re.sub(r"\s*·\s*ฮุก.*$", "", src.get("title") or "").strip()
     new = []
     for k, v in enumerate(variants):
@@ -588,7 +602,10 @@ def add_hook_variants(proj, ci, variants):
             have.setdefault(ph.get("id"), ph)
         ids = [o["id"] for o in v["opening"]]
         head = [have[o["id"]] if o["id"] in have else {"id": o["id"], "text": o["text"]} for o in v["opening"]]
-        c["phrases"] = head + [ph for ph in c["phrases"] if ph.get("id") not in ids]
+        rest = [ph for ph in c["phrases"] if ph.get("id") not in ids]
+        if retell:
+            rest.sort(key=lambda ph: phrase_range(ph, ids_all)[0])
+        c["phrases"] = head + rest
         c["own_order"] = True  # an opening the user asked for: the long video keeps it (plain_long)
         c["hook_text"] = v["hook_text"]
         if v.get("post_title"):

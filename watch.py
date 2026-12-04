@@ -10,9 +10,9 @@ clips travel back through the same folder. Nothing here talks to Google - the sy
 
 What is still in the top of the folder is still to do; a video is dealt with once. Moving one back makes it go again.
 
-How a video is cut is set in tab ①: the number of clips and their length are the ones kept there (config.clip_plan),
-and so is whether a video that shows several products gets a clip for every product (config.split_wanted) - read
-when the video is taken in.
+How a video is cut is set in tab ①: the cutting style chosen there (config.clip_mode), the number of clips and their
+length kept for that style (config.clip_plan), and whether a video that shows several products gets a clip for every
+product (config.splits) - read when the video is taken in.
 """
 import collections
 import json
@@ -27,7 +27,7 @@ import traceback
 
 import phone
 import project
-from config import APP_DIR, clip_plan, load_settings, save_settings, split_wanted
+from config import APP_DIR, clip_mode, clip_plan, load_settings, save_settings, splits, style_name
 
 DONE_DIR = "คลิปที่เสร็จแล้ว"
 ORIG_DIR = "ต้นฉบับที่ทำแล้ว"
@@ -408,13 +408,15 @@ def _take(folder, path, size, mtime, entry, cfg):
            f"AutoClip รับวิดีโอ \"{name}\" แล้ว ({time.strftime('%d/%m/%Y %H:%M')}) กำลังตัดและเรนเดอร์ให้\n"
            "พอเสร็จ ไฟล์นี้จะหายไป แล้วมีคลิปกับแคปชันขึ้นมาในโฟลเดอร์นี้แทน")
     local = os.path.join(phone.UPLOAD_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}", name)
-    n, lo, hi = clip_plan(cfg)  # as set in tab ① at this moment
-    split = split_wanted(cfg)
+    mode = clip_mode(cfg)  # as set in tab ① at this moment: the cutting style, and its number and length
+    n, lo, hi = clip_plan(cfg, mode)
+    split = splits(cfg, mode)
     _active[key] = phone.enqueue(
-        name, local, _context(path), n, auto=True, fetch=path, origin="drive", span=(lo, hi), split=split,
+        name, local, _context(path), n, auto=True, fetch=path, origin="drive", span=(lo, hi), split=split, mode=mode,
         on_start=lambda job, k=key: _started(k),
         on_done=lambda job, proj, err, p=path, r=res: _ended(p, r, proj, err, job.get("notes")))
-    _log(f"รับ {name} เข้าคิว ({n} คลิป ยาว {lo}–{hi} วินาที" + (" · หลายสินค้า = สินค้าละคลิป)" if split else ")"))
+    _log(f"รับ {name} เข้าคิว ({'' if mode == 'sell' else style_name(mode) + ' · '}{n} คลิป ยาว {lo}–{hi} วินาที"
+         + (" · หลายสินค้า = สินค้าละคลิป)" if split else ")"))
 
 
 def scan(folder):

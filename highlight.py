@@ -1,8 +1,21 @@
-"""Ask Claude to pick affiliate-ready short clips from a review transcript."""
+"""Ask Claude to cut short clips out of a transcript, in one of three cutting styles (config.CLIP_MODES):
+
+"sell"  - clips that make people buy: the strongest line first, one product per clip (SYSTEM; what the program
+          always did, and what a clip cut for one product always is);
+"vlog"  - the viewer comes along: a stretch of the video in the order it happened (VLOG_SYSTEM);
+"story" - one story told to its end: an opening that raises a question, then the story as it was told
+          (STORY_SYSTEM).
+
+What a style promises about the order of the phrases the program makes sure of itself once Claude has answered
+(in_order, as plain_short does for the selling style's 30-second rule).
+"""
+import copy
 import json
 import re
 
 import anthropic
+
+from config import MODE_NAMES, mode_of
 
 TOOL = {
     "name": "submit_clips",
@@ -64,6 +77,14 @@ TOOL = {
     },
 }
 
+# how the subtitle lines of a phrase are marked: the same rule in every cutting style
+_BREAKS = """- Subtitle line breaks: inside each phrase's text, put ' | ' between on-screen subtitle lines. Break at natural
+  Thai phrase / breath boundaries, aiming for the requested syllables per line (shorter or longer is fine when the
+  meaning needs it). Never split a word, a name, or a number from its unit (990 บาท); keep ending particles
+  (ครับ ค่ะ นะ เลย ...) with the words before them; prefer starting a line with connectors (และ แต่ ที่ เพราะ ถ้า).
+"""
+
+# ---------------------------------------------------------------- the selling style
 SYSTEM = """You are a senior short-form video editor for Thai affiliate marketing (TikTok Shop, Shopee Video, Reels, Shorts).
 You receive a talking-head product review transcript split into numbered phrases with source timestamps.
 Cut it into separate short clips that make people buy.
@@ -76,11 +97,7 @@ Rules:
 - Give each clip a different selling angle; avoid reusing the same phrases across clips where possible.
 - Respect the duration target using the given timestamps (sum of phrase durations).
 - Never invent claims, prices or promotions that were not spoken. Subtitle text corrects spelling only.
-- Subtitle line breaks: inside each phrase's text, put ' | ' between on-screen subtitle lines. Break at natural
-  Thai phrase / breath boundaries, aiming for the requested syllables per line (shorter or longer is fine when the
-  meaning needs it). Never split a word, a name, or a number from its unit (990 บาท); keep ending particles
-  (ครับ ค่ะ นะ เลย ...) with the words before them; prefer starting a line with connectors (และ แต่ ที่ เพราะ ถ้า).
-- Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists.
+""" + _BREAKS + """- Hashtags: 3-6, Thai or English, relevant to the product category; no '#fyp' spam lists.
 - Products: list every product the reviewer presents, in order, with the price exactly as spoken (empty when
   no price was said). The same product shown twice is one entry. Do not list things that are only mentioned
   in passing (a competitor, an accessory that is not for sale). For each product also note the flaws the reviewer
@@ -92,6 +109,173 @@ Rules:
 - Exception, short products: a product that the task calls too short to be cut into a highlight gets its whole
   talk as its clip, in the order it was spoken. The rules above about the opening phrase, reordering, retakes and
   the duration target do not apply to such a clip."""
+
+# ---------------------------------------------------------------- the two other styles: vlog and storytelling
+_EDITOR = """You are a senior short-form video editor for Thai creators (TikTok, Reels, Shorts).
+You receive the transcript of a talking video split into numbered phrases with source timestamps.
+"""
+# rules both of them share (the selling style has its own wording of them above)
+_COMMON = """- When the speaker repeated or restarted a sentence (retake), keep only the best, complete take.
+- Respect the duration target using the given timestamps (sum of phrase durations). When the material is shorter
+  than the minimum, use what there is: never pad a clip.
+- Never invent anything that was not said. Subtitle text corrects spelling only.
+""" + _BREAKS
+_PRODUCTS = """- Products: list the things the speaker offers for sale or tells the viewer to buy, in the order they appear,
+  with the price exactly as spoken (empty when no price was said) and the flaws the speaker admits to. The price is
+  what the viewer would pay - never what the speaker paid for the thing. The same product shown twice is one entry.
+  Things that are only seen, used or mentioned in passing are not products. When nothing is for sale, leave the
+  list empty.
+- A product's first_id and last_id mark the one stretch where it is shown and talked about. A recap later in the
+  video does not stretch it, though the price may be taken from there.
+- A clip's "product" names a product of that list only when the whole clip is about that one product."""
+
+VLOG_SYSTEM = _EDITOR + """Cut it into short VLOG clips: the viewer comes along and sees what happened, the way it happened.
+
+Rules:
+- A vlog clip is a stretch of real life with a beginning, a middle and an end: where we are and what we are about
+  to do, what is seen, tried or found on the way and how it feels, and a closing thought. Each clip stands alone.
+- Keep the phrases in the order they were spoken. Never move a phrase forward or back: a vlog follows time. You
+  choose WHICH phrases stay in; their order is given.
+- Open where the moment begins: a line that says where we are or what is about to happen, and that makes sense
+  without the phrase before it. The pull comes from starting at a lively spot and from hook_text - the on-screen
+  title of this part (the place, the activity, the day) - not from a line taken out of its place.
+- Keep what makes it feel real: reactions, small surprises, opinions, the atmosphere, a joke. Cut dead air,
+  fiddling with the camera, words to somebody else that add nothing (asking for a bag, taking a call), repetitions
+  and phrases that trail off unfinished.
+- End on a phrase that closes the moment - a feeling, a verdict, a look ahead - not in the middle of a thought
+  and not on a line said to somebody else.
+- When several clips are asked for, each clip is a different part of the video, in the order things happened
+  (part 1, part 2 ...), and a phrase belongs to one clip only.
+""" + _COMMON + """- cta_text invites the viewer to follow for more. Only when the clip shows something that is for sale may it say
+  where to get it instead.
+- Hashtags: 3-6, Thai or English, about the place, the activity or the topic; no '#fyp' spam lists.
+""" + _PRODUCTS
+
+STORY_SYSTEM = _EDITOR + """Cut it into short STORYTELLING clips: each clip tells one complete story that people watch to the end.
+
+Rules:
+- A story has an opening that makes the viewer need to know what happens; the setup (who, where, what was
+  wanted); the trouble or the turning point; how it came out; and what it means (a lesson, a punchline, a
+  feeling). Every clip has all of these, however short. A talk that is no story yet - a product review, say - is
+  told as one: the problem, the discovery, the try, the result.
+- The opening is 1-2 phrases, played first. They may be taken from later in the talk - a striking line, the moment
+  just before the turn, a question - but never the outcome itself: the clip must still END on how it came out and
+  what it means. When the talk already begins with such a line, simply start there.
+- After the opening, keep the phrases in the order they were told. Do not shuffle the story.
+- Keep what the story needs, and the details that make it vivid: names, numbers, what was said, how it felt. Cut
+  side remarks that lead nowhere, greetings, repetitions and phrases that trail off unfinished.
+- hook_text is the on-screen line of the first seconds: the question the story answers, or its most striking fact.
+  It must not give the ending away.
+- When several clips are asked for, each clip is a different complete story (or a chapter that stands on its own);
+  avoid reusing phrases across clips. Rather make fewer clips than cut one story in half.
+""" + _COMMON + """- cta_text asks for a reaction: a comment, a follow for the next story. Only when the story is about something
+  that is for sale may it say where to get it instead.
+- Hashtags: 3-6, Thai or English, about what the story is about; no '#fyp' spam lists.
+""" + _PRODUCTS
+
+SYSTEMS = {"sell": SYSTEM, "vlog": VLOG_SYSTEM, "story": STORY_SYSTEM}
+
+# The task itself (the user turn) of those two; {n} clips of {lo}-{hi} seconds
+_TASKS = {
+    "vlog": ("Make {n} vlog clip(s), each {lo}-{hi} seconds long. Every clip keeps its phrases in the order they "
+             "were spoken. If the video does not hold that many parts worth watching, make fewer clips.\n"),
+    "story": ("Make {n} storytelling clip(s), each {lo}-{hi} seconds long. Every clip: an opening of 1-2 phrases, "
+              "then the story in the order it was told, ending on how it came out. If the talk does not hold that "
+              "many complete stories, make fewer clips.\n"),
+}
+
+# What the fields of the answer mean in those two (the selling style reads them as TOOL says)
+_SUBJECT = "What the video is about, in a few Thai words (the product's name when the video presents one product)"
+_FOR_SALE = ("The things the speaker offers for sale or tells the viewer to buy, in the order they appear - one entry "
+             "per product. An empty list when nothing is for sale.")
+_CLIP_PRODUCT = ("Only when this whole clip is about ONE product of the products list: its name exactly as written "
+                 "there. Otherwise an empty string.")
+_KEYWORDS = "2-6 words to highlight in subtitles (names, places, numbers, the words that carry the feeling)"
+_POST_TITLE = ("Public title of the post (YouTube Shorts title) in Thai, max 60 characters: makes people want to "
+               "watch; no hashtags")
+_PRICE = ("The price the viewer would pay, exactly as spoken, e.g. '590 บาท'. Never what the speaker paid for it. "
+          "Empty string when no selling price was said. Never guess.")
+_FIRST_ID = "id of the first phrase of the stretch where this product is shown and talked about"
+_LAST_ID = "id of the last phrase of that stretch (a recap later in the video does not count)"
+_TOOL_WORDS = {
+    "vlog": {
+        "tool": "Submit the short vlog clips cut from the video.",
+        "angle": "Which part of the video this clip is, in a few Thai words, e.g. เดินตลาดเช้า, ลองชิมร้านดัง",
+        "hook_text": "On-screen title shown in the first 3 s: where we are / what this part is, max ~30 Thai chars",
+        "phrases": "Phrases in PLAY order, which is the order they were spoken.",
+        "cta_text": "End-screen line, max ~25 Thai chars: an invitation to follow for more",
+        "caption": "Post caption in Thai, 1-3 sentences, in the speaker's own casual voice",
+    },
+    "story": {
+        "tool": "Submit the short storytelling clips cut from the video.",
+        "angle": "What the story is about, in a few Thai words, e.g. บทเรียนจากการโดนโกง",
+        "hook_text": ("On-screen line shown in the first 3 s: the question the story answers or its most striking "
+                      "fact, max ~30 Thai chars. Never the ending."),
+        "phrases": "Phrases in PLAY order: the opening (1-2 phrases) first, then the story in the order it was told.",
+        "cta_text": "End-screen line, max ~25 Thai chars: asks for a comment or a follow",
+        "caption": "Post caption in Thai, 1-3 sentences that make people curious without giving the ending away",
+    },
+}
+
+
+def clip_tool(mode):
+    """The submit_clips tool with its fields described for the cutting style `mode`."""
+    mode = mode_of(mode)
+    if mode == "sell":
+        return TOOL
+    words = _TOOL_WORDS[mode]
+    tool = copy.deepcopy(TOOL)
+    tool["description"] = words["tool"]
+    top = tool["input_schema"]["properties"]
+    top["product"]["description"] = _SUBJECT
+    top["products"]["description"] = _FOR_SALE
+    item = top["products"]["items"]["properties"]
+    item["price"]["description"] = _PRICE
+    item["first_id"]["description"] = _FIRST_ID
+    item["last_id"]["description"] = _LAST_ID
+    clip = top["clips"]["items"]["properties"]
+    clip["product"]["description"] = _CLIP_PRODUCT
+    clip["keywords"]["description"] = _KEYWORDS
+    clip["post_title"]["description"] = _POST_TITLE
+    for field in ("angle", "hook_text", "phrases", "cta_text", "caption"):
+        clip[field]["description"] = words[field]
+    return tool
+
+
+def in_order(clips, by_id, mode):
+    """What a cutting style promises about the order of a clip's phrases, made sure of whatever Claude sent:
+
+    "vlog"  - every clip plays in the order it was spoken, and the clips come in the order of the video;
+    "story" - the opening, at most two phrases, may come from later in the talk; after it the story runs in the
+              order it was told. (An opening is a start that lies later than what follows it; a clip that
+              simply begins at the beginning has none and plays in the order it was told from its first phrase.)
+    The selling style promises nothing of the kind: its clips stay as they are.
+
+    Changes `clips` in place. Returns how many clips got another order."""
+    mode = mode_of(mode)
+    if mode == "sell":
+        return 0
+
+    def when(ph):
+        return by_id[ph["id"]]["s"], by_id[ph["id"]]["e"]
+
+    moved = 0
+    for c in clips:
+        was = c["phrases"]
+        now = sorted(was, key=when)
+        if mode == "story":
+            for k in (2, 1):
+                head, rest = was[:k], sorted(was[k:], key=when)
+                if rest and head == sorted(head, key=when) and when(head[0]) > when(rest[0]):
+                    now = head + rest
+                    break
+        if any(a is not b for a, b in zip(now, was)):
+            c["phrases"] = now
+            moved += 1
+    if mode == "vlog":
+        clips.sort(key=lambda c: when(c["phrases"][0]))
+    return moved
+
 
 PLAIN_UNDER_S = 30  # the setting "plain_under_s" when nothing else is given (config.py)
 
@@ -110,8 +294,14 @@ def _plain_rule(under_s):
 
 
 def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syllables=6, glossary_note="",
-                 plain_under_s=PLAIN_UNDER_S):
+                 plain_under_s=PLAIN_UNDER_S, mode="sell"):
+    """Let Claude cut the clips of a video in the cutting style `mode` (see the top of this file).
+    Returns {"product", "clips", "products"}; a clip that was not cut to sell says so in its "mode"."""
+    mode = mode_of(mode)
     lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
+    if mode != "sell":
+        return _select_other(mode, phrases, lines, n_clips, min_s, max_s, context, model, log, syllables,
+                             glossary_note)
     user = (
         f"Product context from the seller (may be empty): {context or '-'}\n\n"
         f"Make {n_clips} clips, each {min_s}-{max_s} seconds long.\n"
@@ -134,6 +324,48 @@ def select_clips(phrases, n_clips, min_s, max_s, context, model, log=print, syll
             p["name"] + (f" ({p['price']})" if p["price"] else "") for p in products))
     if whole:
         log(plain_note(whole, plain_under_s))
+    return {"product": data.get("product", ""), "clips": clips, "products": products}
+
+
+# what the program put right itself in a clip's order, in words for the user ({n} = how many clips)
+ORDER_NOTES = {"vlog": "จัดลำดับประโยคใหม่ {n} คลิป ให้เรียงตามเวลาจริงในวิดีโอ (สไตล์ Vlog ไม่สลับประโยค)",
+               "story": "จัดลำดับประโยคใหม่ {n} คลิป ให้เรื่องเดินตามลำดับที่เล่า ต่อจากประโยคเปิด "
+                        "(สไตล์ Story Telling สลับได้เฉพาะประโยคเปิด)"}
+
+
+def other_task(mode, n_clips, min_s, max_s, context, syllables=6, glossary_note="", lines=""):
+    """The user turn that asks for vlog or storytelling clips (the selling style's is in select_clips)."""
+    return (
+        f"Context from the creator (may be empty): {context or '-'}\n\n"
+        + _TASKS[mode].format(n=n_clips, lo=min_s, hi=max_s)
+        + f"Subtitle lines: about {syllables} Thai syllables each.\n"
+        + (glossary_note + "\n" if glossary_note else "")
+        + f"\nTranscript phrases:\n{lines}"
+    )
+
+
+def _select_other(mode, phrases, lines, n_clips, min_s, max_s, context, model, log, syllables, glossary_note):
+    """select_clips for the vlog and the storytelling style. No clip per product here and no 30-second rule: those
+    belong to selling. The clips come back in the order their style promises (in_order) and say which style cut
+    them."""
+    name = MODE_NAMES[mode]
+    log(f"ส่งบทพูด {len(phrases)} ท่อนให้ Claude ตัดแบบ {name}…")
+    data = _ask(anthropic.Anthropic(), model,
+                other_task(mode, n_clips, min_s, max_s, context, syllables, glossary_note, lines), log,
+                system=SYSTEMS[mode], tool=clip_tool(mode))
+    by_id = {p["id"]: p for p in phrases}
+    clips = _clean_clips(data, by_id, syllables)
+    products = clean_products(data.get("products"), by_id)
+    moved = in_order(clips, by_id, mode)
+    for c in clips:
+        c["mode"] = mode
+    log(f"Claude ตัดได้ {len(clips)} คลิปแบบ {name}: "
+        + ", ".join(f"{c.get('title', '')} ({c['duration']}s)" for c in clips))
+    if moved:
+        log(ORDER_NOTES[mode].format(n=moved))
+    if products:
+        log(f"พบสินค้า {len(products)} รายการ: " + ", ".join(
+            p["name"] + (f" ({p['price']})" if p["price"] else "") for p in products))
     return {"product": data.get("product", ""), "clips": clips, "products": products}
 
 
@@ -407,22 +639,68 @@ Rules:
 - Never invent claims, prices or promotions that were not spoken. Subtitle text corrects spelling only.
 - Subtitle line breaks: put ' | ' between on-screen lines, at natural Thai phrase boundaries."""
 
+# Other openings for a vlog clip and for a storytelling clip: what stops the scroll there is not a price
+_HOOK_HEAD = """You are a senior short-form video editor for Thai creators (TikTok, Reels, Shorts).
+You receive the transcript of a talking video split into numbered phrases with timestamps, and ONE finished %s
+cut from it. Write alternative OPENINGS for A/B testing. Everything after the opening stays as it is.
 
-def propose_hooks(phrases, clip, n, context, model, log=print, syllables=6, glossary_note=""):
-    """Ask Claude for `n` different openings of one clip. Returns the usable ones:
-    [{"style", "hook_text", "opening": [{"id", "text"}], "post_title"}]."""
+Rules:
+"""
+_HOOK_TAIL = """- The opening must be a complete thought on its own and lead naturally into the rest of the clip.
+- The versions must differ from the current opening and from each other in hook TYPE, not just in wording.
+- Prefer short opening phrases (under about 4 seconds each).
+- hook_text is the on-screen label of the first seconds: punchy, max ~30 Thai characters.
+- Never invent anything that was not said. Subtitle text corrects spelling only.
+- Subtitle line breaks: put ' | ' between on-screen lines, at natural Thai phrase boundaries."""
+HOOK_SYSTEMS = {
+    "sell": HOOK_SYSTEM,
+    "vlog": _HOOK_HEAD % "vlog clip (its phrases play in the order they were spoken)" + """\
+- Each version opens with 1-2 phrases played first as a teaser, before the clip runs in its real order: the best
+  reaction, the most surprising sight, a question, a number. Take them from this clip or from the same part of
+  the transcript, so that the viewer wants to see how we got there.
+""" + _HOOK_TAIL,
+    "story": _HOOK_HEAD % "storytelling clip (an opening, then the story in the order it was told)" + """\
+- Each version opens with 1-2 phrases that make the viewer need to know what happens: a striking line, the moment
+  just before the turning point, a question, a surprising fact. Take them from the story, inside or outside the
+  clip.
+- Never open with the outcome: the last phrase of the clip - how it came out, what it means - stays at the end.
+""" + _HOOK_TAIL,
+}
+# the kinds of opening that are named as examples to each style
+_HOOK_KINDS = {"vlog": "Hook type in 1-3 Thai words, e.g. รีแอคชัน, คำถาม, ภาพเด็ด, ตัวเลข",
+               "story": "Hook type in 1-3 Thai words, e.g. คำถาม, จุดพลิก, ประโยคเด็ด, ข้อเท็จจริง"}
+
+
+def hook_tool(mode):
+    """The submit_hooks tool with the kinds of opening that suit the cutting style `mode` as its examples."""
+    mode = mode_of(mode)
+    if mode == "sell":
+        return HOOK_TOOL
+    tool = copy.deepcopy(HOOK_TOOL)
+    tool["input_schema"]["properties"]["variants"]["items"]["properties"]["style"]["description"] = _HOOK_KINDS[mode]
+    return tool
+
+
+def propose_hooks(phrases, clip, n, context, model, log=print, syllables=6, glossary_note="", mode=None):
+    """Ask Claude for `n` different openings of one clip, of the kind its cutting style opens with (`mode`; None =
+    the style the clip was cut in). Returns the usable ones:
+    [{"style", "hook_text", "opening": [{"id", "text"}], "post_title"}]. An opening that gives a story's ending
+    away - the last phrase of a storytelling clip, played first - is not usable."""
+    mode = mode_of(clip if mode is None else mode)
     by_id = {p["id"]: p for p in phrases}
     lines = "\n".join(f"[{p['id']}] {p['s']:.1f}-{p['e']:.1f}s ({p['e'] - p['s']:.1f}s) {p['text']}" for p in phrases)
     now = "\n".join(f"  [{ph.get('id', '-')}] {ph.get('text', '')}" for ph in clip.get("phrases", []))
+    whose = "Product context from the seller" if mode == "sell" else "Context from the creator"
     user = (
-        f"Product context from the seller (may be empty): {context or '-'}\n\n"
+        f"{whose} (may be empty): {context or '-'}\n\n"
         f"Transcript phrases:\n{lines}\n\n"
         f"The clip as it is now (phrases in play order):\n{now}\n"
         f"Its on-screen hook now: {clip.get('hook_text') or '-'}\n\n"
         f"Write {n} alternative opening(s). Subtitle lines: about {syllables} Thai syllables each.\n"
         + (glossary_note + "\n" if glossary_note else "")
     )
-    data = _ask(anthropic.Anthropic(), model, user, log, system=HOOK_SYSTEM, tool=HOOK_TOOL, key="variants")
+    data = _ask(anthropic.Anthropic(), model, user, log, system=HOOK_SYSTEMS[mode], tool=hook_tool(mode),
+                key="variants")
     current = [ph.get("id") for ph in clip.get("phrases", [])]
     out, seen = [], set()
     for v in data.get("variants", []):
@@ -435,6 +713,8 @@ def propose_hooks(phrases, clip, n, context, model, log=print, syllables=6, glos
         opening, ids = opening[:2], ids[:2]
         if not opening or current[:len(ids)] == ids or tuple(ids) in seen or not (v.get("hook_text") or "").strip():
             continue  # nothing usable, the same opening as now, or a repeat of another version
+        if mode == "story" and len(current) > 1 and current[-1] in ids:
+            continue  # the ending played first: the story would have nothing left to wait for
         seen.add(tuple(ids))
         out.append({"style": (v.get("style") or "").strip()[:24], "hook_text": v["hook_text"].strip(),
                     "opening": opening, "post_title": (v.get("post_title") or "").strip()})

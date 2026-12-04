@@ -13,7 +13,7 @@ import gradio as gr
 import phone
 import post_guides
 import watch
-from config import load_settings, plan_words, save_settings
+from config import MODE_NAMES, cut_words, load_settings, mode_of, save_settings
 
 TAB = "⑥ มือถือ"
 INTRO = ("ส่งวิดีโอจากมือถือให้คอมเครื่องนี้ตัดและเรนเดอร์เอง แล้วรับคลิปกลับไปโพสต์ · "
@@ -22,8 +22,8 @@ SETTINGS_NOTE = """
 งานที่ให้คอม **ตัดและเรนเดอร์เอง** (จากหน้ามือถือหรือ Google Drive) ใช้การตั้งค่าบนคอมเครื่องนี้แบบนี้
 
 - ✅ **ใช้** — สไตล์ทั้งหมดในแท็บ ③ ตามที่ตั้งไว้ล่าสุด (ซับ ป้ายฮุก/CTA เสียงเอฟเฟค) และพจนานุกรมคำเฉพาะในแท็บ ②
-- ☁️ **Google Drive** — ตัดแบบเดียวกับวิดีโอที่ใส่บนคอม ตามค่าที่ตั้งไว้ล่าสุดในแท็บ ① (กล่อง "ตั้งค่าเพิ่มเติม"): จำนวนคลิป ความยาวคลิป และช่องติ๊ก "ตัดเป็นสินค้าละคลิปให้เอง" (ติ๊กไว้ = วิดีโอที่มีหลายสินค้าได้คลิปครบทุกสินค้า) · ข้อมูลสินค้าใช้ชื่อไฟล์วิดีโอ
-- 📱 **หน้ามือถือ** — จำนวนคลิป ความยาวคลิป และข้อมูลสินค้า เลือกและพิมพ์ในหน้ามือถือตอนส่ง
+- ☁️ **Google Drive** — ตัดแบบเดียวกับวิดีโอที่ใส่บนคอม ตามที่ตั้งไว้ล่าสุดในแท็บ ①: **สไตล์การตัดคลิป** (ขายของ / Vlog / Story Telling) และในกล่อง "ตั้งค่าเพิ่มเติม" จำนวนคลิป ความยาวคลิป กับช่องติ๊ก "ตัดเป็นสินค้าละคลิปให้เอง" (ของสไตล์ขายของ: ติ๊กไว้ = วิดีโอที่มีหลายสินค้าได้คลิปครบทุกสินค้า) · ข้อมูลสินค้าใช้ชื่อไฟล์วิดีโอ
+- 📱 **หน้ามือถือ** — สไตล์การตัดคลิป จำนวนคลิป ความยาวคลิป และข้อมูลสินค้า เลือกและพิมพ์ในหน้ามือถือตอนส่ง
 - ❌ **ไม่ใช้** — ตัวเลือกในแท็บ ④ (ไม่มีเพลงประกอบ ไม่มี "CTA เดียวกันทุกคลิป" ส่วนซับ เสียงเอฟเฟค และซูม เปิดเสมอ)
 - ⏭️ **ข้าม** — ขั้นตรวจและแก้ซับในแท็บ ② และการโพสต์ในแท็บ ⑤ (ได้ไฟล์คลิปกับแคปชันกลับไป)
 
@@ -84,9 +84,9 @@ def _watch_options():
 
 def uses_md():
     """The line of the panel that says how a video from the folder is cut: the way tab ① is set, as it is saved
-    right now - the number and the length of the clips, and a clip for every product or not."""
-    return (f"✂️ วิดีโอที่เข้ามาจะถูกตัดตามค่าในแท็บ ① ตอนนี้คือ **{plan_words(load_settings())}** "
-            "(เปลี่ยนได้ที่แท็บ ① ในกล่อง “ตั้งค่าเพิ่มเติม”)")
+    right now - the cutting style, the number and the length of the clips, and a clip for every product or not."""
+    return (f"✂️ วิดีโอที่เข้ามาจะถูกตัดตามค่าในแท็บ ① ตอนนี้คือ **{cut_words(load_settings())}** "
+            "(เปลี่ยนได้ที่แท็บ ①: สไตล์การตัดคลิป และกล่อง “ตั้งค่าเพิ่มเติม”)")
 
 
 def watch_view():
@@ -146,7 +146,8 @@ def jobs_md():
                         + "".join(f" · ⚠️ {str(t)[:260]}" for t in (j.get("notes") or [])[:2]),
                 "error": "❌ ไม่สำเร็จ: " + str(j["status"])[:200]}[j["state"]]
         way = "☁️" if j.get("origin") == "drive" else "📱"
-        lines.append(f"- {time.strftime('%H:%M', time.localtime(j['at']))} {way} **{j['name']}** — {text}")
+        style = "" if mode_of(j) == "sell" else f" ({MODE_NAMES[mode_of(j)]})"  # a vlog or a story says so
+        lines.append(f"- {time.strftime('%H:%M', time.localtime(j['at']))} {way} **{j['name']}**{style} — {text}")
     if not lines:
         return "ยังไม่มีวิดีโอส่งเข้ามาใน 24 ชั่วโมงนี้"
     return "\n".join(lines) + "\n\n📱 = หน้ามือถือ · ☁️ = Google Drive · งานที่เสร็จแล้วเปิดแก้ต่อได้ที่แท็บ ① → **เปิดงานเดิม**"
